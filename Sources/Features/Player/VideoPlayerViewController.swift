@@ -30,6 +30,9 @@ final class VideoPlayerViewController: UIViewController {
     // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
     private var mpvFallbackVolume: Float = 1.0
+    private var outputVolumeObservation: NSKeyValueObservation?
+    private var lastObservedSystemVolume: Float?
+    private var lastGestureVolumeChangeAt: TimeInterval = 0
 
     // Optional Diagnostics HUD (toggled in Settings -> default OFF)
     private let diagHUDContainer = UIView()
@@ -158,6 +161,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     deinit {
+        stopObservingHardwareVolume()
         cancelTimersAndTasks()
         for obs in lifecycleObservers {
             NotificationCenter.default.removeObserver(obs)
@@ -243,6 +247,7 @@ final class VideoPlayerViewController: UIViewController {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        startObservingHardwareVolume()
         if !isScreenLocked {
             scheduleHUDAutoHide()
         }
@@ -255,6 +260,11 @@ final class VideoPlayerViewController: UIViewController {
         if isBeingDismissed {
             OrientationLockManager.shared.resetToFreeIfDismissing(self)
         }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        stopObservingHardwareVolume()
     }
 
     override func viewDidLayoutSubviews() {
@@ -1251,6 +1261,8 @@ final class VideoPlayerViewController: UIViewController {
 
     private func applySystemVolume(_ value: Float) {
         let clamped = max(0.0, min(1.0, value))
+        lastGestureVolumeChangeAt = CACurrentMediaTime()
+        lastObservedSystemVolume = clamped
         if let slider = systemVolumeSlider() {
             slider.value = clamped
             slider.sendActions(for: .touchUpInside)
@@ -1258,6 +1270,52 @@ final class VideoPlayerViewController: UIViewController {
             mpvFallbackVolume = clamped
             engine?.setVolume(Double(clamped * 100.0))
         }
+    }
+
+    private func startObservingHardwareVolume() {
+        guard outputVolumeObservation == nil else { return }
+        let session = AVAudioSession.sharedInstance()
+        lastObservedSystemVolume = session.outputVolume
+        outputVolumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let newVolume = change.newValue else { return }
+            DispatchQueue.main.async {
+                self?.handleSystemOutputVolumeChanged(newVolume)
+            }
+        }
+    }
+
+    private func stopObservingHardwareVolume() {
+        outputVolumeObservation?.invalidate()
+        outputVolumeObservation = nil
+    }
+
+    private func handleSystemOutputVolumeChanged(_ newVolume: Float) {
+        guard !hasShutDown else { return }
+        let clamped = max(0.0, min(1.0, newVolume))
+
+        // Ignore duplicate callbacks with unchanged volume (prevents false HUD on player open)
+        if let previous = lastObservedSystemVolume, abs(clamped - previous) < 0.001 {
+            return
+        }
+        lastObservedSystemVolume = clamped
+
+        // Ignore changes originating from our own right-side swipe gesture
+        if activeVerticalAdjust == .volume || (CACurrentMediaTime() - lastGestureVolumeChangeAt) < 0.25 {
+            return
+        }
+
+        // If player was muted via Mute button and user presses hardware volume up, unmute cleanly
+        if isMuted && clamped > 0.001 {
+            isMuted = false
+            engine?.setMuted(false)
+            muteButton.setImage(
+                UIImage(systemName: "speaker.wave.2.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+                for: .normal
+            )
+        }
+
+        volumeEdgeBar.show(value: clamped)
+        volumeEdgeBar.scheduleFadeOut(after: 0.8)
     }
 
     private func clampPan() {

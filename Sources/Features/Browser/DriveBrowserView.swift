@@ -4,6 +4,7 @@ struct DriveBrowserView: View {
     @StateObject private var viewModel = DriveBrowserViewModel()
     @ObservedObject private var accountStore = AccountStore.shared
     @ObservedObject private var sessionStore = ActiveSessionStore.shared
+    @ObservedObject private var thumbCache = ContinueThumbCache.shared
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 10),
@@ -301,7 +302,8 @@ struct DriveBrowserView: View {
                     DriveListRowView(
                         item: item,
                         accountId: activeAccountId,
-                        watchRecord: record
+                        watchRecord: record,
+                        thumbRevision: thumbCache.revision
                     )
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -357,7 +359,8 @@ struct DriveBrowserView: View {
                         DriveGridCellView(
                             item: item,
                             accountId: activeAccountId,
-                            watchRecord: record
+                            watchRecord: record,
+                            thumbRevision: thumbCache.revision
                         )
                     }
                     .buttonStyle(PlainButtonStyle())
@@ -416,10 +419,16 @@ private struct DriveListRowView: View {
     let item: DriveItem
     let accountId: String
     let watchRecord: WatchRecord?
+    let thumbRevision: Int
 
     var body: some View {
         HStack(spacing: 12) {
-            DriveThumbnailView(item: item, accountId: accountId, size: CGSize(width: 48, height: 48))
+            DriveThumbnailView(
+                item: item,
+                accountId: accountId,
+                size: CGSize(width: 48, height: 48),
+                thumbRevision: thumbRevision
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -487,11 +496,17 @@ private struct DriveGridCellView: View {
     let item: DriveItem
     let accountId: String
     let watchRecord: WatchRecord?
+    let thumbRevision: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomTrailing) {
-                DriveThumbnailView(item: item, accountId: accountId, size: CGSize(width: 108, height: 84))
+                DriveThumbnailView(
+                    item: item,
+                    accountId: accountId,
+                    size: CGSize(width: 108, height: 84),
+                    thumbRevision: thumbRevision
+                )
                     .frame(maxWidth: .infinity)
                     .frame(height: 84)
 
@@ -547,6 +562,7 @@ private struct DriveThumbnailView: View {
     let item: DriveItem
     let accountId: String
     let size: CGSize
+    let thumbRevision: Int
 
     @State private var image: UIImage?
 
@@ -576,8 +592,16 @@ private struct DriveThumbnailView: View {
         }
         .frame(width: size.width, height: size.height)
         .cornerRadius(8)
-        .task(id: item.cacheKey) {
-            guard !item.isFolder, item.thumbnailLink != nil, !accountId.isEmpty else {
+        .task(id: "\(item.cacheKey)|\(item.isVideo ? thumbRevision : 0)") {
+            guard !item.isFolder else {
+                image = nil
+                return
+            }
+            if item.isVideo, let sceneThumb = ContinueThumbCache.shared.loadThumbnail(for: item.effectiveId) {
+                image = sceneThumb
+                return
+            }
+            guard item.thumbnailLink != nil, !accountId.isEmpty else {
                 image = nil
                 return
             }
