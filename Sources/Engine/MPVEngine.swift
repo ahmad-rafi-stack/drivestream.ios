@@ -1,0 +1,1212 @@
+import AVFoundation
+import Foundation
+import Libmpv
+import UIKit
+
+/// Production-oriented Plan A playback engine backed by libmpv + MoltenVK (PRD §5, §6, §7).
+/// Threading rules:
+/// - All mpv mutations go through `commandQueue` (serial) using async mpv APIs. Zero sync mpv calls on main thread.
+/// - Event loop (`mpv_wait_event`) runs on dedicated `eventQueue`.
+/// - `mpv_terminate_destroy` is NEVER called on main thread.
+/// - `MetalLayerView` is strongly retained until AFTER `mpv_terminate_destroy` completes.
+final class MPVEngine: PlayerEngine {
+    private static let instanceLock = NSLock()
+    private static var _liveCount: Int = 0
+
+    static var liveInstanceCount: Int {
+        instanceLock.lock()
+        defer { instanceLock.unlock() }
+        return _liveCount
+    }
+
+    var onEvent: ((PlayerEvent) -> Void)?
+
+    private let renderer: RendererOption
+    private let tokenProvider: DriveTokenProvider?
+    private(set) var metalLayerView: MetalLayerView
+    private var currentMetalLayer: CAMetalLayer
+    private var onMetalViewRecreated: ((MetalLayerView) -> Void)?
+
+    private let commandQueue = DispatchQueue(label: "com.rafi.drivestream.mpv.command", qos: .userInitiated)
+    private let eventQueue = DispatchQueue(label: "com.rafi.drivestream.mpv.event", qos: .userInitiated)
+    private let stateLock = NSLock()
+
+    // Core mpv state (mutated on commandQueue / synchronized with stateLock)
+    private var mpvHandle: OpaquePointer?
+    private var streamBridge: MPVStreamBridge?
+    private var eventLoopGroup: DispatchGroup?
+    private var stopEventLoopFlag: Bool = false
+    private var isShutDown: Bool = false
+
+    // Lifecycle & recovery state (§6)
+    private var lifecycleState: EngineLifecycleState = .idle
+    private var currentItem: MediaRef?
+    private var userIntentIsPlaying: Bool = true
+    private var generation: Int = 0
+    private var hasFileLoadedForGeneration: Bool = false
+    private var hasPlaybackRestartForGeneration: Bool = false
+    private var isScrubbing: Bool = false
+
+    private var savedPosition: Double = 0
+    private var savedDuration: Double = 0
+    private var activeVidTrackId: String = "auto"
+    private var lastDiskFlushAt: Date = .distantPast
+    private var lastTelemetryEmitAt: Date = .distantPast
+
+    private var currentTracks: [MediaTrack] = []
+    private var telemetry = PlayerTelemetry()
+
+    private var recoveryWatchdogWorkItem: DispatchWorkItem?
+    private var hasAttemptedRecreateOnRecovery: Bool = false
+    private var audioObservers: [NSObjectProtocol] = []
+
+    init(
+        renderer: RendererOption = .gpuNext,
+        metalLayerView: MetalLayerView = MetalLayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180)),
+        tokenProvider: DriveTokenProvider? = nil,
+        onMetalViewRecreated: ((MetalLayerView) -> Void)? = nil
+    ) {
+        self.renderer = renderer
+        self.metalLayerView = metalLayerView
+        self.currentMetalLayer = metalLayerView.metalLayer
+        self.tokenProvider = tokenProvider
+        self.onMetalViewRecreated = onMetalViewRecreated
+
+        Self.instanceLock.lock()
+        Self._liveCount += 1
+        let live = Self._liveCount
+        Self.instanceLock.unlock()
+
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "MPVEngine",
+            "init renderer=\(renderer.rawValue) (live=\(live))"
+        )
+
+        setupAudioSessionObservers()
+        commandQueue.async { [weak self] in
+            self?.initializeMPVOnCommandQueue()
+        }
+    }
+
+    deinit {
+        for observer in audioObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        audioObservers.removeAll()
+
+        Self.instanceLock.lock()
+        Self._liveCount = max(0, Self._liveCount - 1)
+        let remaining = Self._liveCount
+        Self.instanceLock.unlock()
+
+        DiagnosticLogger.shared.log(.info, category: "MPVEngine", "deinit (live=\(remaining))")
+    }
+
+    // MARK: - PlayerEngine Protocol
+
+    func load(_ item: MediaRef, startAt: Double, paused: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            self.loadOnCommandQueue(item, startAt: max(0, startAt), paused: paused, resetRecoveryCounter: true)
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.userIntentIsPlaying = !paused
+            self.setPropertyFlagAsync(handle, "pause", paused)
+            if paused {
+                self.persistProgressIfAllowed(sync: false)
+            }
+        }
+    }
+
+    func seek(to seconds: Double, exact: Bool) {
+        let clamped = max(0, seconds)
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            let mode = exact ? "absolute+exact" : "absolute+keyframes"
+            self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), mode])
+            if self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
+                self.savedPosition = clamped
+            }
+        }
+    }
+
+    func setSpeed(_ speed: Double) {
+        let clamped = max(0.25, min(4.0, speed))
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.setPropertyDoubleAsync(handle, "speed", clamped)
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.setPropertyFlagAsync(handle, "mute", muted)
+        }
+    }
+
+    func tracks() -> [MediaTrack] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentTracks
+    }
+
+    func select(_ track: MediaTrack?, kind: TrackKind) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            let propName: String
+            switch kind {
+            case .video:
+                propName = "vid"
+            case .audio:
+                propName = "aid"
+            case .subtitle:
+                propName = "sid"
+            }
+
+            let value = track.map { String($0.id) } ?? "no"
+            if kind == .video, value != "no" {
+                self.activeVidTrackId = value
+            }
+            self.setPropertyStringAsync(handle, propName, value)
+            DiagnosticLogger.shared.log(.info, category: "MPVEngine", "Selected \(propName)=\(value)")
+
+            // Refresh track list shortly after property update
+            self.commandQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.refreshTrackListOnCommandQueue()
+            }
+        }
+    }
+
+    func addSubtitle(fileURL: URL) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.runCommandAsync(handle, ["sub-add", fileURL.path, "select"])
+        }
+    }
+
+    func setVideoEnabled(_ enabled: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            if enabled {
+                let targetVid = self.activeVidTrackId.isEmpty ? "auto" : self.activeVidTrackId
+                self.setPropertyStringAsync(handle, "vid", targetVid)
+            } else {
+                if let currentVid = Self.getPropertyString(handle, "vid"),
+                   !currentVid.isEmpty,
+                   currentVid != "no" {
+                    self.activeVidTrackId = currentVid
+                }
+                self.setPropertyStringAsync(handle, "vid", "no")
+            }
+        }
+    }
+
+    func setMemoryTrimmed(_ trimmed: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            if trimmed {
+                self.setPropertyStringAsync(handle, "demuxer-max-bytes", "8MiB")
+                self.setPropertyStringAsync(handle, "demuxer-max-back-bytes", "4MiB")
+                self.streamBridge?.clearTransientCaches()
+            } else {
+                self.setPropertyStringAsync(handle, "demuxer-max-bytes", "64MiB")
+                self.setPropertyStringAsync(handle, "demuxer-max-back-bytes", "32MiB")
+            }
+        }
+    }
+
+    func setZoom(scale: Double, panX: Double, panY: Double) {
+        let zoomLog2 = log2(max(0.25, min(8.0, scale)))
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.setPropertyDoubleAsync(handle, "video-zoom", zoomLog2)
+            self.setPropertyDoubleAsync(handle, "video-pan-x", panX)
+            self.setPropertyDoubleAsync(handle, "video-pan-y", panY)
+        }
+    }
+
+    func setFill(_ fill: Bool) {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.setPropertyDoubleAsync(handle, "panscan", fill ? 1.0 : 0.0)
+        }
+    }
+
+    func setScrubbing(_ scrubbing: Bool) {
+        commandQueue.async { [weak self] in
+            self?.isScrubbing = scrubbing
+        }
+    }
+
+    func retryCurrentItem() {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let item = self.currentItem else { return }
+            let pos = self.savedPosition
+            let shouldPause = !self.userIntentIsPlaying
+            DiagnosticLogger.shared.log(.info, category: "MPVEngine", String(format: "Manual retry at %.2fs", pos))
+            self.emitStatus("Mencoba memutar ulang...")
+            self.loadOnCommandQueue(item, startAt: pos, paused: shouldPause, resetRecoveryCounter: true)
+        }
+    }
+
+    func shutdown() {
+        // Normal close by user: clear ActivePlayerSession so cold-start jetsam banner is not shown.
+        ActiveSessionStore.shared.clearActiveSession(sync: false)
+        shutdownInternal(preserveActiveSession: false)
+    }
+
+    // MARK: - App Lifecycle Hooks (PRD §6)
+
+    func handleWillResignActive() {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            guard self.lifecycleState == .ready || self.lifecycleState == .loading else { return }
+            // Preserve userIntentIsPlaying BEFORE pausing for resignActive
+            self.persistProgressIfAllowed(sync: false)
+            self.setPropertyFlagAsync(handle, "pause", true)
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "MPVEngine",
+                String(format: "willResignActive -> paused (userIntentPlay=%@, pos=%.2fs)", self.userIntentIsPlaying.description, self.savedPosition)
+            )
+        }
+    }
+
+    func handleDidEnterBackground() {
+        // Begin background task on main thread without ever blocking main thread with a semaphore.
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "DriveStreamBackgroundTrim") {
+            DiagnosticLogger.shared.log(.warning, category: "MPVEngine", "Background task expired before completion")
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
+
+        commandQueue.async { [weak self] in
+            defer {
+                DispatchQueue.main.async {
+                    if bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                        bgTaskId = .invalid
+                    }
+                }
+            }
+
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+
+            self.cancelRecoveryWatchdogOnCommandQueue()
+            self.persistProgressIfAllowed(sync: true)
+            self.setLifecycleStateOnCommandQueue(.background)
+
+            // Save active video track ID before disabling video output
+            if let currentVid = Self.getPropertyString(handle, "vid"),
+               !currentVid.isEmpty,
+               currentVid != "no" {
+                self.activeVidTrackId = currentVid
+            }
+
+            self.setPropertyFlagAsync(handle, "pause", true)
+            self.setPropertyStringAsync(handle, "vid", "no")
+            self.setPropertyStringAsync(handle, "demuxer-max-bytes", "8MiB")
+            self.setPropertyStringAsync(handle, "demuxer-max-back-bytes", "4MiB")
+            self.streamBridge?.clearTransientCaches()
+
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "MPVEngine",
+                String(format: "didEnterBackground -> trimmed cache (8/4 MiB), vid=no (saved vid=%@, pos=%.2fs)", self.activeVidTrackId, self.savedPosition)
+            )
+            DiagnosticLogger.shared.flushSync()
+        }
+    }
+
+    func handleWillEnterForeground() {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            self.restoreFromBackgroundIfNeededOnCommandQueue()
+        }
+    }
+
+    func handleDidBecomeActive() {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            if self.lifecycleState == .background {
+                self.restoreFromBackgroundIfNeededOnCommandQueue()
+            } else if self.lifecycleState == .ready, let handle = self.mpvHandle {
+                // Returning from brief control center / notification shade without full backgrounding
+                self.configureAudioSession()
+                self.setPropertyFlagAsync(handle, "pause", !self.userIntentIsPlaying)
+            }
+        }
+    }
+
+    // MARK: - Private Setup & Audio Session (§5 & §7)
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+        } catch {
+            DiagnosticLogger.shared.log(.error, category: "Audio", "AVAudioSession setup failed: \(error.localizedDescription)")
+        }
+
+        let actualCategory = session.category.rawValue
+        let actualMode = session.mode.rawValue
+        telemetry.audioSessionCategory = actualCategory
+        telemetry.audioSessionMode = actualMode
+        DiagnosticLogger.shared.log(.info, category: "Audio", "AVAudioSession active | category=\(actualCategory) mode=\(actualMode)")
+    }
+
+    private func setupAudioSessionObservers() {
+        let nc = NotificationCenter.default
+
+        let interruptionObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self = self,
+                  let info = notification.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+                return
+            }
+
+            self.commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+                switch type {
+                case .began:
+                    DiagnosticLogger.shared.log(.info, category: "Audio", "Audio interruption began -> pausing")
+                    self.setPropertyFlagAsync(handle, "pause", true)
+                case .ended:
+                    let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                    let shouldResume = options.contains(.shouldResume)
+                    DiagnosticLogger.shared.log(
+                        .info,
+                        category: "Audio",
+                        "Audio interruption ended | shouldResume=\(shouldResume) userIntentPlay=\(self.userIntentIsPlaying)"
+                    )
+                    if shouldResume && self.userIntentIsPlaying && self.lifecycleState == .ready {
+                        self.configureAudioSession()
+                        self.setPropertyFlagAsync(handle, "pause", false)
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self = self,
+                  let info = notification.userInfo,
+                  let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+                  reason == .oldDeviceUnavailable else {
+                return
+            }
+
+            DiagnosticLogger.shared.log(.info, category: "Audio", "Audio route oldDeviceUnavailable -> auto-pausing")
+            self.setPaused(true)
+        }
+
+        let resetObs = nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            DiagnosticLogger.shared.log(.warning, category: "Audio", "mediaServicesWereReset -> recreating engine at saved position")
+            self.commandQueue.async { [weak self] in
+                self?.recreateEngineAtSavedPositionOnCommandQueue()
+            }
+        }
+
+        audioObservers = [interruptionObs, routeObs, resetObs]
+    }
+
+    private func initializeMPVOnCommandQueue() {
+        precondition(!Thread.isMainThread, "MPVEngine must never initialize on main thread")
+        guard !isShutDown else { return }
+
+        configureAudioSession()
+
+        guard let handle = mpv_create() else {
+            setLifecycleStateOnCommandQueue(.failed)
+            emitEvent(.error("mpv_create() gagal menginisialisasi engine."))
+            return
+        }
+
+        _ = mpv_request_log_messages(handle, "info")
+
+        // Retain `metalLayerView` and pass CAMetalLayer pointer via `wid` (PRD §5)
+        let layerPtr = Unmanaged.passUnretained(currentMetalLayer).toOpaque()
+        var widValue = Int64(Int(bitPattern: layerPtr))
+        checkOptionStatus("wid", mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widValue))
+
+        // Mandatory PRD §5 options before mpv_initialize
+        let options: [(String, String)] = [
+            ("vo", renderer.rawValue),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("hwdec", "videotoolbox,videotoolbox-copy"),
+            ("profile", "fast"),
+            ("config", "no"),
+            ("ytdl", "no"),
+            ("load-scripts", "no"),
+            ("cache", "yes"),
+            ("demuxer-max-bytes", "64MiB"),
+            ("demuxer-max-back-bytes", "32MiB"),
+            ("keep-open", "yes"),
+            ("embeddedfonts", "yes"),
+            ("sub-auto", "no"),
+            ("slang", "id,ind,en,eng"),
+            ("alang", "jpn,ja"),
+            ("mute", "no") // PRD §7: unmuted by default
+        ]
+        for (key, value) in options {
+            checkOptionStatus("\(key)=\(value)", mpv_set_option_string(handle, key, value))
+        }
+
+        // Register custom `drive://` stream callback bridge
+        let bridge = MPVStreamBridge { [weak self] uri in
+            return self?.makeDriveStreamSource(for: uri)
+        }
+        bridge.register(on: handle)
+        self.streamBridge = bridge
+
+        let initStatus = mpv_initialize(handle)
+        if initStatus < 0 {
+            let errStr = Self.errorString(initStatus)
+            DiagnosticLogger.shared.log(.error, category: "MPVEngine", "mpv_initialize failed: \(errStr)")
+            mpv_terminate_destroy(handle)
+            self.streamBridge = nil
+            setLifecycleStateOnCommandQueue(.failed)
+            emitEvent(.error("mpv_initialize gagal: \(errStr)"))
+            return
+        }
+
+        self.mpvHandle = handle
+        telemetry.vo = renderer.rawValue
+
+        // Observe playback & telemetry properties
+        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 5, "hwdec-current", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 6, "current-vo", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 7, "frame-drop-count", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 8, "decoder-frame-drop-count", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 9, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 10, "vid", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 11, "track-list/count", MPV_FORMAT_INT64)
+
+        startEventLoopOnCommandQueue(handle: handle)
+        DiagnosticLogger.shared.log(.info, category: "MPVEngine", "mpv_initialize succeeded (vo=\(renderer.rawValue))")
+    }
+
+    private func startEventLoopOnCommandQueue(handle: OpaquePointer) {
+        let group = DispatchGroup()
+        stateLock.lock()
+        stopEventLoopFlag = false
+        eventLoopGroup = group
+        stateLock.unlock()
+
+        group.enter()
+        eventQueue.async { [weak self] in
+            defer { group.leave() }
+            while true {
+                guard let self = self else { break }
+                self.stateLock.lock()
+                let shouldStop = self.stopEventLoopFlag
+                self.stateLock.unlock()
+                if shouldStop { break }
+
+                guard let eventPtr = mpv_wait_event(handle, 0.2) else { break }
+                let event = eventPtr.pointee
+                if event.event_id == MPV_EVENT_NONE {
+                    continue
+                }
+                if event.event_id == MPV_EVENT_SHUTDOWN {
+                    break
+                }
+                self.handleMPVEventOnEventQueue(event, handle: handle)
+            }
+        }
+    }
+
+    private func handleMPVEventOnEventQueue(_ event: mpv_event, handle: OpaquePointer) {
+        switch event.event_id {
+        case MPV_EVENT_LOG_MESSAGE:
+            if let raw = event.data {
+                let msg = raw.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+                let prefix = msg.prefix.map { String(cString: $0) } ?? "mpv"
+                let level = msg.level.map { String(cString: $0) } ?? "info"
+                let text = msg.text.map { String(cString: $0) } ?? ""
+                DiagnosticLogger.shared.logMPV(prefix: prefix, level: level, text: text)
+            }
+
+        case MPV_EVENT_FILE_LOADED:
+            commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                let gen = self.generation
+                self.hasFileLoadedForGeneration = true
+                DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPV_EVENT_FILE_LOADED (gen=\(gen))")
+                self.refreshTrackListOnCommandQueue()
+                self.emitEvent(.fileLoaded(generation: gen))
+            }
+
+        case MPV_EVENT_PLAYBACK_RESTART:
+            commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                let gen = self.generation
+                self.hasPlaybackRestartForGeneration = true
+                self.hasAttemptedRecreateOnRecovery = false
+                self.cancelRecoveryWatchdogOnCommandQueue()
+
+                if self.lifecycleState != .background {
+                    self.setLifecycleStateOnCommandQueue(.ready)
+                    self.emitStatus(nil)
+                }
+
+                // Verify actual AVAudioSession after mpv audio output initializes (PRD §7)
+                let session = AVAudioSession.sharedInstance()
+                self.telemetry.audioSessionCategory = session.category.rawValue
+                self.telemetry.audioSessionMode = session.mode.rawValue
+                DiagnosticLogger.shared.log(
+                    .info,
+                    category: "MPVEngine",
+                    "MPV_EVENT_PLAYBACK_RESTART (gen=\(gen)) | vo=\(self.telemetry.vo) hwdec=\(self.telemetry.hwdecCurrent) audio=\(session.category.rawValue)/\(session.mode.rawValue)"
+                )
+
+                self.emitTelemetry(force: true)
+                self.emitEvent(.playbackRestart(generation: gen))
+            }
+
+        case MPV_EVENT_END_FILE:
+            var reasonStr = "unknown"
+            var errMsg: String? = nil
+            if let raw = event.data {
+                let endFile = raw.assumingMemoryBound(to: mpv_event_end_file.self).pointee
+                switch endFile.reason {
+                case MPV_END_FILE_REASON_EOF:
+                    reasonStr = "eof"
+                case MPV_END_FILE_REASON_STOP:
+                    reasonStr = "stop"
+                case MPV_END_FILE_REASON_QUIT:
+                    reasonStr = "quit"
+                case MPV_END_FILE_REASON_ERROR:
+                    reasonStr = "error"
+                    errMsg = Self.errorString(endFile.error)
+                case MPV_END_FILE_REASON_REDIRECT:
+                    reasonStr = "redirect"
+                default:
+                    reasonStr = "other(\(endFile.reason.rawValue))"
+                }
+            }
+            commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                DiagnosticLogger.shared.log(
+                    errMsg != nil ? .error : .info,
+                    category: "MPVEngine",
+                    "MPV_EVENT_END_FILE reason=\(reasonStr) err=\(errMsg ?? "none")"
+                )
+                if let errMsg = errMsg {
+                    self.persistProgressIfAllowed(sync: false)
+                    self.setLifecycleStateOnCommandQueue(.failed)
+                    self.emitStatus("Playback gagal: \(errMsg)")
+                    self.emitEvent(.error("Playback error: \(errMsg)"))
+                }
+                self.emitEvent(.ended(reason: reasonStr, errorMessage: errMsg))
+            }
+
+        case MPV_EVENT_PROPERTY_CHANGE:
+            guard let raw = event.data else { return }
+            let prop = raw.assumingMemoryBound(to: mpv_event_property.self).pointee
+            guard let namePtr = prop.name else { return }
+            let propName = String(cString: namePtr)
+
+            var doubleVal: Double?
+            var int64Val: Int64?
+            var flagVal: Bool?
+            var stringVal: String?
+
+            if let dataPtr = prop.data {
+                switch prop.format {
+                case MPV_FORMAT_DOUBLE:
+                    doubleVal = dataPtr.assumingMemoryBound(to: Double.self).pointee
+                case MPV_FORMAT_INT64:
+                    int64Val = dataPtr.assumingMemoryBound(to: Int64.self).pointee
+                case MPV_FORMAT_FLAG:
+                    flagVal = dataPtr.assumingMemoryBound(to: CInt.self).pointee != 0
+                case MPV_FORMAT_STRING:
+                    if let cStr = dataPtr.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                        stringVal = String(cString: cStr)
+                    }
+                default:
+                    break
+                }
+            }
+
+            commandQueue.async { [weak self] in
+                self?.applyObservedPropertyOnCommandQueue(
+                    name: propName,
+                    doubleVal: doubleVal,
+                    int64Val: int64Val,
+                    flagVal: flagVal,
+                    stringVal: stringVal
+                )
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func applyObservedPropertyOnCommandQueue(
+        name: String,
+        doubleVal: Double?,
+        int64Val: Int64?,
+        flagVal: Bool?,
+        stringVal: String?
+    ) {
+        guard !isShutDown else { return }
+
+        switch name {
+        case "time-pos":
+            if let pos = doubleVal, pos.isFinite, pos >= 0 {
+                telemetry.position = pos
+                if hasFileLoadedForGeneration && hasPlaybackRestartForGeneration && !isScrubbing && lifecycleState == .ready {
+                    savedPosition = pos
+                    let now = Date()
+                    if now.timeIntervalSince(lastDiskFlushAt) >= 10.0 {
+                        persistProgressIfAllowed(sync: false)
+                    }
+                }
+                emitEvent(.timeChanged(position: pos, duration: telemetry.duration))
+                emitTelemetry(force: false)
+            }
+
+        case "duration":
+            if let dur = doubleVal, dur.isFinite, dur > 0 {
+                telemetry.duration = dur
+                savedDuration = dur
+                emitEvent(.timeChanged(position: telemetry.position, duration: dur))
+                emitTelemetry(force: true)
+            }
+
+        case "pause":
+            if let paused = flagVal {
+                telemetry.isPaused = paused
+                emitEvent(.pauseChanged(paused))
+                emitTelemetry(force: true)
+            }
+
+        case "paused-for-cache":
+            if let buffering = flagVal {
+                telemetry.isBuffering = buffering
+                emitTelemetry(force: true)
+            }
+
+        case "hwdec-current":
+            telemetry.hwdecCurrent = (stringVal?.isEmpty == false) ? stringVal! : "none (CPU)"
+            emitTelemetry(force: true)
+
+        case "current-vo":
+            if let vo = stringVal, !vo.isEmpty {
+                telemetry.vo = vo
+                emitTelemetry(force: true)
+            }
+
+        case "frame-drop-count":
+            if let drops = int64Val {
+                telemetry.frameDropCount = drops
+                emitTelemetry(force: false)
+            }
+
+        case "decoder-frame-drop-count":
+            if let drops = int64Val {
+                telemetry.decoderFrameDropCount = drops
+                emitTelemetry(force: false)
+            }
+
+        case "demuxer-cache-duration":
+            if let dur = doubleVal, dur.isFinite {
+                telemetry.demuxerCacheDuration = dur
+                emitTelemetry(force: false)
+            }
+
+        case "vid":
+            if let vid = stringVal, !vid.isEmpty, vid != "no" {
+                activeVidTrackId = vid
+            }
+
+        case "track-list/count":
+            refreshTrackListOnCommandQueue()
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Load & Background Recovery (§5 & §6)
+
+    private func loadOnCommandQueue(
+        _ item: MediaRef,
+        startAt: Double,
+        paused: Bool,
+        resetRecoveryCounter: Bool
+    ) {
+        guard let handle = mpvHandle else {
+            DiagnosticLogger.shared.log(.warning, category: "MPVEngine", "load called with nil handle -> initializing first")
+            initializeMPVOnCommandQueue()
+            guard mpvHandle != nil else { return }
+            loadOnCommandQueue(item, startAt: startAt, paused: paused, resetRecoveryCounter: resetRecoveryCounter)
+            return
+        }
+
+        if resetRecoveryCounter {
+            hasAttemptedRecreateOnRecovery = false
+        }
+        cancelRecoveryWatchdogOnCommandQueue()
+
+        generation += 1
+        hasFileLoadedForGeneration = false
+        hasPlaybackRestartForGeneration = false
+        currentItem = item
+        savedPosition = max(0, startAt)
+        userIntentIsPlaying = !paused
+
+        let isCurrentlyBackground = (lifecycleState == .background)
+        if !isCurrentlyBackground {
+            setLifecycleStateOnCommandQueue(.loading)
+        }
+
+        var loadOptions: [String] = []
+        if startAt > 0.1 {
+            loadOptions.append(String(format: "start=%.3f", startAt))
+        }
+        if isCurrentlyBackground {
+            // PRD §6: If load runs while in background, enforce vid=no until foreground
+            loadOptions.append("vid=no")
+        }
+
+        setPropertyFlagAsync(handle, "pause", paused || isCurrentlyBackground)
+
+        // PRD §5: mpv 0.38+ loadfile signature: ["loadfile", url, "replace", "-1", options]
+        var cmdArgs = ["loadfile", item.mpvURLString, "replace", "-1"]
+        if !loadOptions.isEmpty {
+            cmdArgs.append(loadOptions.joined(separator: ","))
+        }
+
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "MPVEngine",
+            "loadfile gen=\(generation) file=\(item.fileName) start=\(String(format: "%.2f", startAt))s paused=\(paused)"
+        )
+        runCommandAsync(handle, cmdArgs)
+    }
+
+    private func restoreFromBackgroundIfNeededOnCommandQueue() {
+        guard lifecycleState == .background else { return }
+        guard let handle = mpvHandle else {
+            recreateEngineAtSavedPositionOnCommandQueue()
+            return
+        }
+
+        setLifecycleStateOnCommandQueue(.restoring)
+        emitStatus("Memulihkan video...")
+        configureAudioSession()
+
+        // PRD §6: Restore demuxer cache, re-enable video track, exact seek, restore userIntent
+        setPropertyStringAsync(handle, "demuxer-max-bytes", "64MiB")
+        setPropertyStringAsync(handle, "demuxer-max-back-bytes", "32MiB")
+        let targetVid = activeVidTrackId.isEmpty ? "auto" : activeVidTrackId
+        setPropertyStringAsync(handle, "vid", targetVid)
+
+        if savedPosition > 0.1 && hasFileLoadedForGeneration {
+            runCommandAsync(handle, ["seek", String(format: "%.3f", savedPosition), "absolute+exact"])
+        }
+        setPropertyFlagAsync(handle, "pause", !userIntentIsPlaying)
+
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "MPVEngine",
+            String(format: "Restoring from background -> vid=%@, seek=%.2fs, play=%@", targetVid, savedPosition, userIntentIsPlaying.description)
+        )
+
+        // Start 8s watchdog: if no playback-restart, fallback to loadfile with start=
+        let currentGen = generation
+        scheduleRecoveryWatchdogOnCommandQueue(afterSeconds: 8.0) { [weak self] in
+            guard let self = self, !self.isShutDown, self.lifecycleState == .restoring else { return }
+            guard let item = self.currentItem, self.generation == currentGen else { return }
+
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "MPVEngine",
+                String(format: "Recovery watchdog (8s) expired -> fallback loadfile start=%.2fs", self.savedPosition)
+            )
+            self.emitStatus("Memuat ulang stream di posisi terakhir...")
+            self.loadOnCommandQueue(item, startAt: self.savedPosition, paused: !self.userIntentIsPlaying, resetRecoveryCounter: false)
+
+            // Second 8s watchdog: if still no restart, recreate mpv + MetalLayerView once
+            self.scheduleRecoveryWatchdogOnCommandQueue(afterSeconds: 8.0) { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                guard !self.hasPlaybackRestartForGeneration else { return }
+                if !self.hasAttemptedRecreateOnRecovery {
+                    self.hasAttemptedRecreateOnRecovery = true
+                    DiagnosticLogger.shared.log(.warning, category: "MPVEngine", "Second recovery watchdog expired -> recreating mpv + MetalLayerView once")
+                    self.recreateEngineAtSavedPositionOnCommandQueue()
+                } else {
+                    self.setLifecycleStateOnCommandQueue(.failed)
+                    self.emitStatus("Pemulihan gagal — ketuk Coba lagi")
+                    self.emitEvent(.error("Pemulihan video gagal. Silakan ketuk Coba lagi."))
+                }
+            }
+        }
+    }
+
+    private func recreateEngineAtSavedPositionOnCommandQueue() {
+        guard !isShutDown else { return }
+        let itemToRestore = currentItem
+        let posToRestore = savedPosition
+        let shouldPause = !userIntentIsPlaying
+
+        emitStatus("Membuat ulang engine...")
+        destroyHandleOnCommandQueue()
+
+        // Recreate MetalLayerView on main thread synchronously from commandQueue (never vice versa!)
+        DispatchQueue.main.sync {
+            let newView = MetalLayerView(frame: self.metalLayerView.bounds)
+            self.metalLayerView = newView
+            self.currentMetalLayer = newView.metalLayer
+            self.onMetalViewRecreated?(newView)
+        }
+
+        initializeMPVOnCommandQueue()
+        if let item = itemToRestore, mpvHandle != nil {
+            loadOnCommandQueue(item, startAt: posToRestore, paused: shouldPause, resetRecoveryCounter: false)
+        }
+    }
+
+    private func shutdownInternal(preserveActiveSession: Bool) {
+        // Strongly capture self until destroyHandleOnCommandQueue() finishes so mpv_handle never leaks on dismiss.
+        commandQueue.async {
+            guard !self.isShutDown else { return }
+            if preserveActiveSession {
+                self.persistProgressIfAllowed(sync: true)
+            } else if let item = self.currentItem, self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
+                // Save watch history even on clean close
+                ActiveSessionStore.shared.saveWatchRecord(
+                    accountId: item.accountId,
+                    fileId: item.fileId,
+                    parentFolderId: item.parentFolderId,
+                    fileName: item.fileName,
+                    position: self.savedPosition,
+                    duration: self.savedDuration,
+                    sync: false
+                )
+            }
+
+            self.isShutDown = true
+            self.cancelRecoveryWatchdogOnCommandQueue()
+            self.destroyHandleOnCommandQueue()
+            self.setLifecycleStateOnCommandQueue(.idle)
+            DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPVEngine shutdown complete on background queue")
+        }
+    }
+
+    private func destroyHandleOnCommandQueue() {
+        precondition(!Thread.isMainThread, "mpv_terminate_destroy must NEVER be called on main thread")
+
+        streamBridge?.cancelAllActiveStreams()
+
+        guard let handle = mpvHandle else {
+            streamBridge = nil
+            return
+        }
+        mpvHandle = nil
+
+        stateLock.lock()
+        stopEventLoopFlag = true
+        let group = eventLoopGroup
+        eventLoopGroup = nil
+        stateLock.unlock()
+
+        mpv_wakeup(handle)
+        group?.wait()
+
+        // Only after event loop has exited do we terminate & destroy mpv
+        mpv_terminate_destroy(handle)
+        // Release streamBridge only AFTER mpv_terminate_destroy returns (stream_cb.h guarantee)
+        streamBridge = nil
+    }
+
+    // MARK: - Persistence & Watchdog Helpers
+
+    private func persistProgressIfAllowed(sync: Bool) {
+        guard hasFileLoadedForGeneration,
+              hasPlaybackRestartForGeneration,
+              !isScrubbing,
+              let item = currentItem,
+              savedPosition.isFinite,
+              savedPosition >= 0 else {
+            return
+        }
+
+        lastDiskFlushAt = Date()
+
+        ActiveSessionStore.shared.saveWatchRecord(
+            accountId: item.accountId,
+            fileId: item.fileId,
+            parentFolderId: item.parentFolderId,
+            fileName: item.fileName,
+            position: savedPosition,
+            duration: savedDuration,
+            sync: sync
+        )
+
+        let session = ActivePlayerSession(
+            sourceKind: item.sourceKind,
+            accountId: item.accountId,
+            fileId: item.fileId,
+            parentFolderId: item.parentFolderId,
+            fileName: item.fileName,
+            localBookmarkData: item.localBookmarkData,
+            renderer: renderer.rawValue,
+            position: savedPosition,
+            duration: savedDuration,
+            audioTrackPref: nil,
+            subTrackPref: nil,
+            orientationMode: "free",
+            isScreenLocked: false,
+            updatedAt: Date()
+        )
+        ActiveSessionStore.shared.saveActiveSession(session, sync: sync)
+    }
+
+    private func scheduleRecoveryWatchdogOnCommandQueue(afterSeconds: TimeInterval, block: @escaping () -> Void) {
+        cancelRecoveryWatchdogOnCommandQueue()
+        let item = DispatchWorkItem(block: block)
+        recoveryWatchdogWorkItem = item
+        commandQueue.asyncAfter(deadline: .now() + afterSeconds, execute: item)
+    }
+
+    private func cancelRecoveryWatchdogOnCommandQueue() {
+        recoveryWatchdogWorkItem?.cancel()
+        recoveryWatchdogWorkItem = nil
+    }
+
+    private func makeDriveStreamSource(for uri: String) -> ByteStreamSource? {
+        // Format: drive://<accountId>/<fileId>
+        guard uri.hasPrefix("drive://") else { return nil }
+        let stripped = String(uri.dropFirst("drive://".count))
+        let parts = stripped.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        let accountId = String(parts[0])
+        let fileId = String(parts[1])
+
+        guard let tokenProvider = tokenProvider else {
+            DiagnosticLogger.shared.log(.error, category: "MPVEngine", "No DriveTokenProvider configured for \(uri)")
+            return nil
+        }
+
+        return DriveByteSource(
+            accountId: accountId,
+            fileId: fileId,
+            tokenProvider: tokenProvider
+        ) { [weak self] statusMsg in
+            self?.commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                self.emitStatus(statusMsg)
+            }
+        }
+    }
+
+    // MARK: - Track List & Property Helpers
+
+    private func refreshTrackListOnCommandQueue() {
+        guard let handle = mpvHandle else { return }
+        guard let countStr = Self.getPropertyString(handle, "track-list/count"),
+              let count = Int(countStr),
+              count > 0 else {
+            stateLock.lock()
+            currentTracks = []
+            stateLock.unlock()
+            emitEvent(.tracksChanged([]))
+            return
+        }
+
+        var parsed: [MediaTrack] = []
+        for idx in 0..<count {
+            guard let idStr = Self.getPropertyString(handle, "track-list/\(idx)/id"),
+                  let id = Int(idStr),
+                  let typeStr = Self.getPropertyString(handle, "track-list/\(idx)/type") else {
+                continue
+            }
+
+            let kind: TrackKind
+            switch typeStr {
+            case "video":
+                kind = .video
+            case "audio":
+                kind = .audio
+            case "sub":
+                kind = .subtitle
+            default:
+                continue
+            }
+
+            let title = Self.getPropertyString(handle, "track-list/\(idx)/title")
+            let lang = Self.getPropertyString(handle, "track-list/\(idx)/lang")
+            let codec = Self.getPropertyString(handle, "track-list/\(idx)/codec")
+            let selected = Self.getPropertyString(handle, "track-list/\(idx)/selected") == "yes"
+            let isDefault = Self.getPropertyString(handle, "track-list/\(idx)/default") == "yes"
+            let isExternal = Self.getPropertyString(handle, "track-list/\(idx)/external") == "yes"
+
+            parsed.append(
+                MediaTrack(
+                    id: id,
+                    kind: kind,
+                    title: title,
+                    language: lang,
+                    codec: codec,
+                    isSelected: selected,
+                    isDefault: isDefault,
+                    isExternal: isExternal
+                )
+            )
+        }
+
+        stateLock.lock()
+        currentTracks = parsed
+        stateLock.unlock()
+        emitEvent(.tracksChanged(parsed))
+    }
+
+    private func runCommandAsync(_ handle: OpaquePointer, _ args: [String], replyUserdata: UInt64 = 0) {
+        var cArgs: [UnsafePointer<CChar>?] = args.map { arg in
+            guard let dup = strdup(arg) else { return nil }
+            return UnsafePointer(dup)
+        }
+        cArgs.append(nil)
+
+        let status = mpv_command_async(handle, replyUserdata, &cArgs)
+        for ptr in cArgs {
+            if let p = ptr {
+                free(UnsafeMutablePointer(mutating: p))
+            }
+        }
+        if status < 0 {
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "MPVEngine",
+                "mpv_command_async(\(args.first ?? "")) failed: \(Self.errorString(status))"
+            )
+        }
+    }
+
+    private func setPropertyStringAsync(_ handle: OpaquePointer, _ name: String, _ value: String) {
+        value.withCString { cStr in
+            var ptr: UnsafePointer<CChar>? = cStr
+            let status = mpv_set_property_async(handle, 0, name, MPV_FORMAT_STRING, &ptr)
+            if status < 0 {
+                DiagnosticLogger.shared.log(
+                    .warning,
+                    category: "MPVEngine",
+                    "mpv_set_property_async(\(name)=\(value)) failed: \(Self.errorString(status))"
+                )
+            }
+        }
+    }
+
+    private func setPropertyFlagAsync(_ handle: OpaquePointer, _ name: String, _ value: Bool) {
+        var flag: CInt = value ? 1 : 0
+        let status = mpv_set_property_async(handle, 0, name, MPV_FORMAT_FLAG, &flag)
+        if status < 0 {
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "MPVEngine",
+                "mpv_set_property_async(\(name)=\(value)) failed: \(Self.errorString(status))"
+            )
+        }
+    }
+
+    private func setPropertyDoubleAsync(_ handle: OpaquePointer, _ name: String, _ value: Double) {
+        var val = value
+        let status = mpv_set_property_async(handle, 0, name, MPV_FORMAT_DOUBLE, &val)
+        if status < 0 {
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "MPVEngine",
+                "mpv_set_property_async(\(name)=\(value)) failed: \(Self.errorString(status))"
+            )
+        }
+    }
+
+    private func setLifecycleStateOnCommandQueue(_ newState: EngineLifecycleState) {
+        lifecycleState = newState
+        telemetry.state = newState
+        emitEvent(.stateChanged(newState))
+        emitTelemetry(force: true)
+    }
+
+    private func emitStatus(_ message: String?) {
+        telemetry.statusMessage = message
+        emitEvent(.statusMessage(message))
+        emitTelemetry(force: true)
+    }
+
+    private func emitTelemetry(force: Bool) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastTelemetryEmitAt) < 0.4 {
+            return
+        }
+        lastTelemetryEmitAt = now
+        telemetry.activeHTTPRequests = streamBridge?.totalActiveHTTPRequests ?? 0
+        let snapshot = telemetry
+        emitEvent(.telemetryUpdated(snapshot))
+    }
+
+    private func emitEvent(_ event: PlayerEvent) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onEvent?(event)
+        }
+    }
+
+    private func checkOptionStatus(_ label: String, _ status: CInt) {
+        if status < 0 {
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "MPVEngine",
+                "Option \(label) returned \(status) (\(Self.errorString(status)))"
+            )
+        }
+    }
+
+    private static func getPropertyString(_ handle: OpaquePointer, _ name: String) -> String? {
+        guard let cStr = mpv_get_property_string(handle, name) else { return nil }
+        defer { mpv_free(cStr) }
+        return String(cString: cStr)
+    }
+
+    private static func errorString(_ code: CInt) -> String {
+        if let cStr = mpv_error_string(code) {
+            return String(cString: cStr)
+        }
+        return "mpv error \(code)"
+    }
+}

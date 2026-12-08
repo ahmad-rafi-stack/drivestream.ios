@@ -1,0 +1,168 @@
+import Foundation
+
+enum RendererOption: String, CaseIterable, Codable, Identifiable {
+    case gpuNext = "gpu-next"
+    case gpu = "gpu"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .gpuNext:
+            return "gpu-next (Default)"
+        case .gpu:
+            return "gpu (Cadangan)"
+        }
+    }
+}
+
+enum MediaSource: Equatable {
+    case localFile(URL)
+    case drive(accountId: String, fileId: String)
+}
+
+struct MediaRef: Equatable {
+    let source: MediaSource
+    let fileName: String
+    let parentFolderId: String?
+    let localBookmarkData: Data?
+
+    init(
+        source: MediaSource,
+        fileName: String,
+        parentFolderId: String? = nil,
+        localBookmarkData: Data? = nil
+    ) {
+        self.source = source
+        self.fileName = fileName
+        self.parentFolderId = parentFolderId
+        self.localBookmarkData = localBookmarkData
+    }
+
+    var mpvURLString: String {
+        switch source {
+        case .localFile(let url):
+            return url.path
+        case .drive(let accountId, let fileId):
+            return "drive://\(accountId)/\(fileId)"
+        }
+    }
+
+    var accountId: String {
+        switch source {
+        case .localFile:
+            return "local"
+        case .drive(let accountId, _):
+            return accountId
+        }
+    }
+
+    var fileId: String {
+        switch source {
+        case .localFile(let url):
+            return url.path
+        case .drive(_, let fileId):
+            return fileId
+        }
+    }
+
+    var sourceKind: PersistedSourceKind {
+        switch source {
+        case .localFile:
+            return .localFile
+        case .drive:
+            return .googleDrive
+        }
+    }
+}
+
+enum TrackKind: String, Codable {
+    case video
+    case audio
+    case subtitle
+}
+
+struct MediaTrack: Identifiable, Equatable {
+    let id: Int
+    let kind: TrackKind
+    let title: String?
+    let language: String?
+    let codec: String?
+    let isSelected: Bool
+    let isDefault: Bool
+    let isExternal: Bool
+
+    var displayTitle: String {
+        var parts: [String] = ["#\(id)"]
+        if let lang = language, !lang.isEmpty {
+            parts.append(lang)
+        }
+        if let title = title, !title.isEmpty {
+            parts.append(title)
+        }
+        if let codec = codec, !codec.isEmpty {
+            parts.append("(\(codec))")
+        }
+        if isDefault {
+            parts.append("[default]")
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
+enum EngineLifecycleState: String {
+    case idle
+    case loading
+    case ready
+    case background
+    case restoring
+    case failed
+}
+
+struct PlayerTelemetry: Equatable {
+    var vo: String = "-"
+    var hwdecCurrent: String = "-"
+    var frameDropCount: Int64 = 0
+    var decoderFrameDropCount: Int64 = 0
+    var demuxerCacheDuration: Double = 0
+    var position: Double = 0
+    var duration: Double = 0
+    var isPaused: Bool = false
+    var isBuffering: Bool = false
+    var audioSessionCategory: String = "-"
+    var audioSessionMode: String = "-"
+    var activeHTTPRequests: Int = 0
+    var state: EngineLifecycleState = .idle
+    var statusMessage: String? = nil
+}
+
+enum PlayerEvent {
+    case stateChanged(EngineLifecycleState)
+    case fileLoaded(generation: Int)
+    case playbackRestart(generation: Int)
+    case timeChanged(position: Double, duration: Double)
+    case pauseChanged(Bool)
+    case tracksChanged([MediaTrack])
+    case telemetryUpdated(PlayerTelemetry)
+    case statusMessage(String?)
+    case ended(reason: String, errorMessage: String?)
+    case error(String)
+}
+
+/// Core playback abstraction (PRD §3).
+protocol PlayerEngine: AnyObject {
+    var onEvent: ((PlayerEvent) -> Void)? { get set } // selalu dipanggil di main
+    func load(_ item: MediaRef, startAt: Double, paused: Bool)
+    func setPaused(_ paused: Bool)
+    func seek(to seconds: Double, exact: Bool)
+    func setSpeed(_ speed: Double)
+    func setMuted(_ muted: Bool)
+    func tracks() -> [MediaTrack]
+    func select(_ track: MediaTrack?, kind: TrackKind)
+    func addSubtitle(fileURL: URL)
+    func setVideoEnabled(_ enabled: Bool)
+    func setMemoryTrimmed(_ trimmed: Bool) // kecilkan demuxer cache saat background
+    func setZoom(scale: Double, panX: Double, panY: Double)
+    func setFill(_ fill: Bool)
+    func shutdown()
+}

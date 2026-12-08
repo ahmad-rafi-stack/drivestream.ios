@@ -20,7 +20,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         OrientationLockManager.shared.attach(windowScene: windowScene)
 
         let window = UIWindow(windowScene: windowScene)
-        let rootViewController = OrientationAwareHostingController(rootView: DiagnosticsDashboardView())
+        let rootViewController = OrientationAwareHostingController(rootView: RootTabView())
         window.rootViewController = rootViewController
         self.window = window
         window.makeKeyAndVisible()
