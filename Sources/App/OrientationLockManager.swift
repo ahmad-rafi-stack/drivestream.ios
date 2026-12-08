@@ -5,8 +5,21 @@ enum OrientationMode: Equatable {
     case free
     case landscape
     case pinned(UIInterfaceOrientation)
+
+    var persistenceKey: String {
+        switch self {
+        case .free:
+            return "free"
+        case .landscape:
+            return "landscape"
+        case .pinned(let side):
+            return "pinned:\(side.rawValue)"
+        }
+    }
 }
 
+/// Manages 3 orientation lock modes (`free`, `landscape`, `pinned(side)`) consistently on iOS 15 & iOS 16+ (PRD §9).
+/// Reads active side strictly from `windowScene.interfaceOrientation` and guarantees non-empty orientation masks.
 final class OrientationLockManager: ObservableObject {
     static let shared = OrientationLockManager()
 
@@ -19,9 +32,17 @@ final class OrientationLockManager: ObservableObject {
         self.windowScene = windowScene
     }
 
+    var currentInterfaceOrientation: UIInterfaceOrientation {
+        if let scene = windowScene {
+            return scene.interfaceOrientation
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first?.interfaceOrientation ?? .portrait
+    }
+
     var currentLandscapeSide: UIInterfaceOrientation {
-        if let current = windowScene?.interfaceOrientation,
-           current == .landscapeLeft || current == .landscapeRight {
+        let current = currentInterfaceOrientation
+        if current == .landscapeLeft || current == .landscapeRight {
             return current
         }
         return .landscapeRight
@@ -36,6 +57,8 @@ final class OrientationLockManager: ObservableObject {
             return .landscape
         case .pinned(let side):
             switch side {
+            case .portrait:
+                return .portrait
             case .landscapeLeft:
                 return .landscapeLeft
             case .landscapeRight:
@@ -46,10 +69,44 @@ final class OrientationLockManager: ObservableObject {
         }
     }
 
-    func applyMode(_ newMode: OrientationMode, viewController: UIViewController? = nil) {
+    /// Freezes the screen to whichever orientation is currently active (used by Screen Lock so lying down never flips 180°).
+    func pinCurrentOrientation(viewController: UIViewController? = nil) {
+        let current = currentInterfaceOrientation
+        let side: UIInterfaceOrientation
+        switch current {
+        case .portrait, .landscapeLeft, .landscapeRight:
+            side = current
+        default:
+            side = .landscapeRight
+        }
+        applyMode(.pinned(side), viewController: viewController)
+    }
+
+    /// Toggles between Landscape lock and Portrait/Free mode (works even when Control Center Portrait Lock is ON).
+    @discardableResult
+    func toggleLandscapeRotation(viewController: UIViewController? = nil) -> OrientationMode {
+        let current = currentInterfaceOrientation
+        let isCurrentlyLandscape = (current == .landscapeLeft || current == .landscapeRight)
+        if mode == .free && !isCurrentlyLandscape {
+            applyMode(.landscape, viewController: viewController)
+            return .landscape
+        } else if mode == .landscape || isCurrentlyLandscape {
+            applyMode(.free, forcePortraitOnFree: true, viewController: viewController)
+            return .free
+        } else {
+            applyMode(.landscape, viewController: viewController)
+            return .landscape
+        }
+    }
+
+    func applyMode(
+        _ newMode: OrientationMode,
+        forcePortraitOnFree: Bool = false,
+        viewController: UIViewController? = nil
+    ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.applyMode(newMode, viewController: viewController)
+                self?.applyMode(newMode, forcePortraitOnFree: forcePortraitOnFree, viewController: viewController)
             }
             return
         }
@@ -59,9 +116,16 @@ final class OrientationLockManager: ObservableObject {
 
         if #available(iOS 16.0, *) {
             viewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            if let scene = windowScene {
+            let requestMask: UIInterfaceOrientationMask
+            if newMode == .free && forcePortraitOnFree {
+                requestMask = .portrait
+            } else {
+                requestMask = targetMask
+            }
+            let activeScene = windowScene ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+            if let scene = activeScene {
                 let preferences = UIWindowScene.GeometryPreferences.iOS(
-                    interfaceOrientations: targetMask
+                    interfaceOrientations: requestMask
                 )
                 scene.requestGeometryUpdate(preferences) { error in
                     DiagnosticLogger.shared.log(
@@ -72,27 +136,37 @@ final class OrientationLockManager: ObservableObject {
                 }
             }
         } else {
-            if let deviceOrientation = targetDeviceOrientation(for: newMode) {
+            if let deviceOrientation = targetDeviceOrientation(for: newMode, forcePortraitOnFree: forcePortraitOnFree) {
                 UIDevice.current.setValue(deviceOrientation.rawValue, forKey: "orientation")
             }
             UIViewController.attemptRotationToDeviceOrientation()
         }
+
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "Orientation",
+            "Applied orientation mode=\(newMode.persistenceKey) (activeInterface=\(currentInterfaceOrientation.rawValue))"
+        )
     }
 
-    /// PRD §9: Reset to free orientation only when the presenting player VC is actually being dismissed.
+    /// PRD §9: Reset to free orientation ONLY when the presenting player VC is actually being dismissed.
     func resetToFreeIfDismissing(_ viewController: UIViewController) {
         guard viewController.isBeingDismissed else { return }
-        applyMode(.free, viewController: viewController)
+        applyMode(.free, forcePortraitOnFree: false, viewController: viewController)
     }
 
-    private func targetDeviceOrientation(for mode: OrientationMode) -> UIDeviceOrientation? {
+    private func targetDeviceOrientation(for mode: OrientationMode, forcePortraitOnFree: Bool) -> UIDeviceOrientation? {
         switch mode {
         case .free:
-            return nil
+            return forcePortraitOnFree ? .portrait : nil
         case .landscape:
-            return currentLandscapeSide == .landscapeLeft ? .landscapeRight : .landscapeLeft
+            let side = currentLandscapeSide
+            // UIInterfaceOrientation.landscapeRight maps to UIDeviceOrientation.landscapeLeft and vice versa
+            return side == .landscapeLeft ? .landscapeRight : .landscapeLeft
         case .pinned(let side):
             switch side {
+            case .portrait:
+                return .portrait
             case .landscapeLeft:
                 return .landscapeRight
             case .landscapeRight:

@@ -1,6 +1,6 @@
 import UIKit
 
-/// Modern YouTube-style full-screen UIKit video player (PRD §5, §6, §7, §8, §9 & M3).
+/// Modern YouTube-style full-screen UIKit video player (PRD §5, §6, §7, §8, §9 & M3/M4).
 /// Uses `PlayerEngine` (`MPVEngine` + `DriveByteSource`) without ever importing `Libmpv`.
 final class VideoPlayerViewController: UIViewController {
     private static let speedOptions: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -15,7 +15,7 @@ final class VideoPlayerViewController: UIViewController {
     private var currentMetalView: MetalLayerView!
     private var hasShutDown = false
 
-    // View Hierarchy (strict sibling isolation: video -> gestureSurface -> overlays -> HUD)
+    // View Hierarchy (strict sibling isolation: video -> gestureSurface -> feedback -> HUD -> lockOverlay)
     private let videoContainerView = UIView()
     private let gestureSurface = UIView()
     private let leftRippleView = SeekRippleOverlayView()
@@ -29,14 +29,17 @@ final class VideoPlayerViewController: UIViewController {
     private let bottomBar = UIView()
     private let bottomGradientLayer = CAGradientLayer()
 
+    private let lockOverlay = ScreenLockOverlayView()
+
     // Top bar controls
     private let backButton = UIButton(type: .system)
     private let titleLabel = UILabel()
+    private let rightControlsStack = UIStackView()
     private let audioButton = UIButton(type: .system)
     private let subtitleButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
     private let fillButton = UIButton(type: .system)
-    private let lockPlaceholderButton = UIButton(type: .system)
+    private let lockButton = UIButton(type: .system)
 
     // Center controls
     private let centerPlayButton = UIButton(type: .system)
@@ -53,7 +56,7 @@ final class VideoPlayerViewController: UIViewController {
     private let nextButton = UIButton(type: .system)
     private let rotateButton = UIButton(type: .system)
 
-    // Playback state
+    // Playback & Screen Lock state (persisted across background & Prev/Next episode switches)
     private var hudVisible = true
     private var hudAutoHideWorkItem: DispatchWorkItem?
     private var toastHideWorkItem: DispatchWorkItem?
@@ -65,11 +68,15 @@ final class VideoPlayerViewController: UIViewController {
     private var currentDuration: Double = 0
     private var isEngineLoading = true
 
-    // Gesture state (single recognizer tap counter, 2x hold, pinch/pan zoom)
+    private var isScreenLocked = false
+    private var orientationModeBeforeLock: OrientationMode = .free
+
+    // Gesture state (30% left / 40% center / 30% right, <= 0.24s & <= 48pt double-tap, 0.60s accumulation)
     private var singleTapWorkItem: DispatchWorkItem?
     private var skipWindowWorkItem: DispatchWorkItem?
     private var skipCommitWorkItem: DispatchWorkItem?
     private var lastTapSide: TapZone?
+    private var lastTapLocation: CGPoint = .zero
     private var lastTapTime: TimeInterval = 0
     private var accumulatedSkipSeconds: Int = 0
     private var skipBasePosition: Double = 0
@@ -81,16 +88,13 @@ final class VideoPlayerViewController: UIViewController {
     private var pinchStartScale: Double = 1.0
     private var panX: Double = 0.0
     private var panY: Double = 0.0
-    private var panStartX: Double = 0.0
-    private var panStartY: Double = 0.0
+    private var lastZoomDispatchAt: TimeInterval = 0
 
     // External subtitles
     private var autoLoadedExternalSubIds: Set<String> = []
     private var externalSubTask: Task<Void, Never>?
 
     private var lifecycleObservers: [NSObjectProtocol] = []
-    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     private enum TapZone {
         case left
@@ -138,7 +142,12 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
-        return !hudVisible
+        return !hudVisible || isScreenLocked
+    }
+
+    /// PRD §9: Defer system edge gestures so player interactions & screen lock stay protected.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        return .all
     }
 
     override func viewDidLoad() {
@@ -149,6 +158,7 @@ final class VideoPlayerViewController: UIViewController {
         setupGestureSurface()
         setupFeedbackOverlays()
         setupHUDOverlay()
+        setupScreenLockOverlay()
         setupLifecycleObservers()
 
         let initialMetal = MetalLayerView(frame: view.bounds)
@@ -179,12 +189,16 @@ final class VideoPlayerViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        scheduleHUDAutoHide()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        if !isScreenLocked {
+            scheduleHUDAutoHide()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         UIApplication.shared.isIdleTimerDisabled = false
+        // PRD §9: Reset orientation to free ONLY when actually being dismissed (not when sheets appear)
         if isBeingDismissed {
             OrientationLockManager.shared.resetToFreeIfDismissing(self)
         }
@@ -256,14 +270,14 @@ final class VideoPlayerViewController: UIViewController {
             gestureSurface.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
-        // 1. Single unified tap recognizer with custom multi-tap accumulator (PRD §9)
+        // 1. Unified tap recognizer with strict 30%/40%/30% zones and <= 0.24s / <= 48pt double-tap check
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleCanvasTap(_:)))
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
         tap.delegate = self
         gestureSurface.addGestureRecognizer(tap)
 
-        // 2. Right-side 40% long-press >= 0.35s for 2x speed hold
+        // 2. Right-side 40% long-press >= 0.35s for 2x speed hold (no haptic)
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleRightLongPress(_:)))
         longPress.minimumPressDuration = 0.35
         longPress.allowableMovement = 24
@@ -275,9 +289,10 @@ final class VideoPlayerViewController: UIViewController {
         pinch.delegate = self
         gestureSurface.addGestureRecognizer(pinch)
 
-        // 4. Pan while zoomed (> 1.05x)
+        // 4. Pan while zoomed (> 1.01x) — supports 1 or 2 fingers seamlessly with incremental delta
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleZoomPan(_:)))
-        pan.maximumNumberOfTouches = 1
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 2
         pan.delegate = self
         gestureSurface.addGestureRecognizer(pan)
     }
@@ -292,12 +307,12 @@ final class VideoPlayerViewController: UIViewController {
             leftRippleView.topAnchor.constraint(equalTo: view.topAnchor),
             leftRippleView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             leftRippleView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            leftRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.38),
+            leftRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.34),
 
             rightRippleView.topAnchor.constraint(equalTo: view.topAnchor),
             rightRippleView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             rightRippleView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            rightRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.38)
+            rightRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.34)
         ])
 
         speed2xPill.translatesAutoresizingMaskIntoConstraints = false
@@ -349,6 +364,20 @@ final class VideoPlayerViewController: UIViewController {
         setupBottomBar()
     }
 
+    private func setupScreenLockOverlay() {
+        lockOverlay.translatesAutoresizingMaskIntoConstraints = false
+        lockOverlay.onUnlocked = { [weak self] in
+            self?.disengageScreenLock()
+        }
+        view.addSubview(lockOverlay)
+        NSLayoutConstraint.activate([
+            lockOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+            lockOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            lockOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            lockOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
     private func setupTopBar() {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.backgroundColor = .clear
@@ -362,48 +391,65 @@ final class VideoPlayerViewController: UIViewController {
         topGradientLayer.locations = [0.0, 0.72, 1.0]
         topBar.layer.insertSublayer(topGradientLayer, at: 0)
 
+        backButton.translatesAutoresizingMaskIntoConstraints = false
         configureIconButton(backButton, systemName: "chevron.left", pointSize: 19, action: #selector(handleCloseTapped))
-        configureIconButton(audioButton, systemName: "speaker.wave.2", pointSize: 16, action: #selector(handleAudioTapped))
+        backButton.setContentHuggingPriority(.required, for: .horizontal)
+        backButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.numberOfLines = 1
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // Distinct `headphones` icon for Audio Track so it never confuses with bottom bar's Mute icon
+        configureIconButton(audioButton, systemName: "headphones", pointSize: 16, action: #selector(handleAudioTapped))
         configureIconButton(subtitleButton, systemName: "captions.bubble", pointSize: 16, action: #selector(handleSubtitleTapped))
         configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
-        configureIconButton(lockPlaceholderButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockPlaceholderTapped))
+        configureIconButton(lockButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockTapped))
 
         speedButton.setTitle("1x", for: .normal)
         speedButton.setTitleColor(.white, for: .normal)
         speedButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
-        speedButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        speedButton.contentEdgeInsets = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         speedButton.addTarget(self, action: #selector(handleSpeedTapped), for: .touchUpInside)
 
-        titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingMiddle
-        titleLabel.numberOfLines = 1
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Tightly grouped trailing controls so there is never an awkward gap in Landscape or Portrait
+        rightControlsStack.translatesAutoresizingMaskIntoConstraints = false
+        rightControlsStack.axis = .horizontal
+        rightControlsStack.spacing = 2
+        rightControlsStack.alignment = .center
+        rightControlsStack.setContentHuggingPriority(.required, for: .horizontal)
+        rightControlsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        [audioButton, subtitleButton, speedButton, fillButton, lockButton].forEach {
+            $0.setContentHuggingPriority(.required, for: .horizontal)
+            $0.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rightControlsStack.addArrangedSubview($0)
+        }
 
-        let topStack = UIStackView(arrangedSubviews: [
-            backButton,
-            titleLabel,
-            audioButton,
-            subtitleButton,
-            speedButton,
-            fillButton,
-            lockPlaceholderButton
-        ])
-        topStack.translatesAutoresizingMaskIntoConstraints = false
-        topStack.axis = .horizontal
-        topStack.spacing = 4
-        topStack.alignment = .center
-        topBar.addSubview(topStack)
+        topBar.addSubview(backButton)
+        topBar.addSubview(titleLabel)
+        topBar.addSubview(rightControlsStack)
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: hudContainer.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor),
 
-            topStack.topAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.topAnchor, constant: 6),
-            topStack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -14),
-            topStack.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            topStack.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -8)
+            backButton.topAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.topAnchor, constant: 4),
+            backButton.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -14),
+            backButton.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            backButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            backButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+            titleLabel.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 4),
+            titleLabel.centerYAnchor.constraint(equalTo: backButton.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: rightControlsStack.leadingAnchor, constant: -8),
+
+            rightControlsStack.centerYAnchor.constraint(equalTo: backButton.centerYAnchor),
+            rightControlsStack.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -8)
         ])
     }
 
@@ -547,7 +593,74 @@ final class VideoPlayerViewController: UIViewController {
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    // MARK: - Video Loading & Episode Switching
+    // MARK: - Screen Lock (PRD §9 & M4)
+
+    private func engageScreenLock() {
+        guard !isScreenLocked else { return }
+        isScreenLocked = true
+
+        // End any active 2x hold cleanly
+        if isHolding2x {
+            isHolding2x = false
+            engine?.setSpeed(speedBefore2xHold)
+            speed2xPill.alpha = 0
+        }
+        singleTapWorkItem?.cancel()
+        skipWindowWorkItem?.cancel()
+        skipCommitWorkItem?.cancel()
+        accumulatedSkipSeconds = 0
+
+        // Freeze orientation to current active side so screen never flips 180° while lying down
+        orientationModeBeforeLock = OrientationLockManager.shared.mode
+        OrientationLockManager.shared.pinCurrentOrientation(viewController: self)
+
+        // Disable ALL gestures on gestureSurface so 0 gestures leak through
+        gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = false }
+
+        // Update lock button icon & hide HUD
+        lockButton.setImage(
+            UIImage(systemName: "lock.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+            for: .normal
+        )
+        setHUDVisible(false)
+        lockOverlay.activateLockOverlay()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+
+        syncEngineUIState()
+        DiagnosticLogger.shared.log(.info, category: "ScreenLock", "Screen Lock ENGAGED (pinned orientation)")
+    }
+
+    private func disengageScreenLock() {
+        guard isScreenLocked else { return }
+        isScreenLocked = false
+
+        lockOverlay.deactivateLockOverlay()
+
+        // Re-enable all gesture recognizers on gestureSurface
+        gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = true }
+
+        // Restore orientation mode prior to lock
+        OrientationLockManager.shared.applyMode(orientationModeBeforeLock, viewController: self)
+
+        lockButton.setImage(
+            UIImage(systemName: "lock.open", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+            for: .normal
+        )
+        setHUDVisible(true)
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+
+        syncEngineUIState()
+        DiagnosticLogger.shared.log(.info, category: "ScreenLock", "Screen Lock DISENGAGED")
+    }
+
+    private func syncEngineUIState() {
+        engine?.updateSessionUIState(
+            orientationMode: OrientationLockManager.shared.mode.persistenceKey,
+            isScreenLocked: isScreenLocked
+        )
+    }
+
+    // MARK: - Video Loading & Episode Switching (Preserves Lock & Orientation)
 
     private func loadVideo(_ video: DriveItem, startAt: Double) {
         currentVideo = video
@@ -574,6 +687,7 @@ final class VideoPlayerViewController: UIViewController {
         engine.setMuted(isMuted)
         engine.setSpeed(playbackSpeed)
         engine.setFill(isFillMode)
+        syncEngineUIState()
     }
 
     private func updateEpisodeNavButtons() {
@@ -643,22 +757,32 @@ final class VideoPlayerViewController: UIViewController {
         }
     }
 
-    // MARK: - Engine Events & Lifecycle
+    // MARK: - Engine Events & Lifecycle (§6 & §7)
 
     private func setupLifecycleObservers() {
         let nc = NotificationCenter.default
         lifecycleObservers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.syncEngineUIState()
                 self?.engine?.handleWillResignActive()
             },
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.syncEngineUIState()
                 self?.engine?.handleDidEnterBackground()
             },
             nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.engine?.handleWillEnterForeground()
             },
             nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.engine?.handleDidBecomeActive()
+                guard let self = self else { return }
+                self.engine?.handleDidBecomeActive()
+                // Preserve lock & orientation state cleanly after returning from background
+                if self.isScreenLocked {
+                    self.hudContainer.alpha = 0
+                    self.hudContainer.isUserInteractionEnabled = false
+                    self.gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = false }
+                    self.lockOverlay.isHidden = false
+                }
             }
         ]
     }
@@ -670,6 +794,8 @@ final class VideoPlayerViewController: UIViewController {
             updateLoadingVisibility()
             if state == .ready {
                 updateStatusBanner(nil, showRetry: false)
+            } else if state == .restoring {
+                updateStatusBanner("Menyambung ulang...", showRetry: false)
             } else if state == .failed {
                 updateStatusBanner("Pemutaran gagal", showRetry: true)
             }
@@ -698,7 +824,7 @@ final class VideoPlayerViewController: UIViewController {
             )
             if paused {
                 cancelHUDAutoHide()
-            } else {
+            } else if !isScreenLocked {
                 scheduleHUDAutoHide()
             }
 
@@ -729,17 +855,20 @@ final class VideoPlayerViewController: UIViewController {
         }
     }
 
-    // MARK: - 60fps Canvas Gestures (PRD §9)
+    // MARK: - 60fps Canvas Gestures (No Haptics, Tight Double-Tap, Smooth Zoom Pan)
 
     @objc private func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
+        guard !isScreenLocked else { return }
+
         let location = gesture.location(in: gestureSurface)
         let width = max(1.0, gestureSurface.bounds.width)
         let ratio = location.x / width
 
+        // 30% left | 40% safe center | 30% right
         let zone: TapZone
-        if ratio < 0.35 {
+        if ratio < 0.30 {
             zone = .left
-        } else if ratio > 0.65 {
+        } else if ratio > 0.70 {
             zone = .right
         } else {
             zone = .center
@@ -747,29 +876,32 @@ final class VideoPlayerViewController: UIViewController {
 
         let now = CACurrentMediaTime()
         let delta = now - lastTapTime
+        let distance = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
 
         // Double-tap center while zoomed (> 1.05x) resets zoom to 1x
-        if zone == .center && zoomScale > 1.05 && lastTapSide == .center && delta <= 0.32 {
+        if zone == .center && zoomScale > 1.05 && lastTapSide == .center && delta <= 0.28 && distance <= 48.0 {
             singleTapWorkItem?.cancel()
             singleTapWorkItem = nil
             lastTapSide = nil
             lastTapTime = 0
-            lightHaptic.impactOccurred()
             resetZoom(showToast: true)
             return
         }
 
-        // Accumulative multi-tap skip on left/right 35% within 0.65s window
-        if (zone == .left || zone == .right) && lastTapSide == zone && delta <= 0.65 {
+        // Strict double-tap initiation (<= 0.24s & <= 48pt), comfortable 0.60s accumulation once active
+        let isContinuation = (accumulatedSkipSeconds != 0 && lastTapSide == zone && delta <= 0.60)
+        let isFreshDoubleTap = (accumulatedSkipSeconds == 0 && lastTapSide == zone && delta <= 0.24 && distance <= 48.0)
+
+        if (zone == .left || zone == .right) && (isContinuation || isFreshDoubleTap) {
             singleTapWorkItem?.cancel()
             singleTapWorkItem = nil
             lastTapTime = now
+            lastTapLocation = location
 
             if accumulatedSkipSeconds == 0 {
                 skipBasePosition = currentPosition
             }
             accumulatedSkipSeconds += (zone == .left ? -10 : 10)
-            lightHaptic.impactOccurred()
 
             let target = clampPosition(skipBasePosition + Double(accumulatedSkipSeconds))
             scrubber.lockToTarget(target)
@@ -781,7 +913,7 @@ final class VideoPlayerViewController: UIViewController {
                 rightRippleView.show(side: .right, totalSeconds: accumulatedSkipSeconds)
             }
 
-            // Coalesce rapid multi-taps into 1 smooth seek (zero seek queue lag!)
+            // Coalesce multi-taps into 1 smooth seek
             skipCommitWorkItem?.cancel()
             let commitWork = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
@@ -789,7 +921,7 @@ final class VideoPlayerViewController: UIViewController {
                 self.engine?.seek(to: finalTarget, exact: true)
             }
             skipCommitWorkItem = commitWork
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: commitWork)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: commitWork)
 
             skipWindowWorkItem?.cancel()
             let resetWindow = DispatchWorkItem { [weak self] in
@@ -797,27 +929,28 @@ final class VideoPlayerViewController: UIViewController {
                 self?.lastTapSide = nil
             }
             skipWindowWorkItem = resetWindow
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: resetWindow)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.60, execute: resetWindow)
             return
         }
 
-        // First tap: wait 0.25s before toggling HUD in case a second tap arrives
+        // First tap: wait 0.24s before toggling HUD in case a second tap arrives
         lastTapSide = zone
+        lastTapLocation = location
         lastTapTime = now
         singleTapWorkItem?.cancel()
         let toggleWork = DispatchWorkItem { [weak self] in
             self?.toggleHUD()
         }
         singleTapWorkItem = toggleWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: toggleWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: toggleWork)
     }
 
     @objc private func handleRightLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard !isScreenLocked else { return }
         switch gesture.state {
         case .began:
             isHolding2x = true
             speedBefore2xHold = playbackSpeed
-            mediumHaptic.impactOccurred()
             engine?.setSpeed(2.0)
             UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
                 self.speed2xPill.alpha = 1.0
@@ -837,6 +970,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard !isScreenLocked else { return }
         switch gesture.state {
         case .began:
             pinchStartScale = zoomScale
@@ -844,19 +978,21 @@ final class VideoPlayerViewController: UIViewController {
         case .changed:
             let newScale = max(1.0, min(4.0, pinchStartScale * Double(gesture.scale)))
             zoomScale = newScale
-            if zoomScale <= 1.02 {
+            if zoomScale <= 1.01 {
                 zoomScale = 1.0
                 panX = 0
                 panY = 0
             } else {
                 clampPan()
             }
-            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+            dispatchZoomUpdate(force: false)
 
         case .ended, .cancelled:
-            if zoomScale <= 1.03 {
+            if zoomScale <= 1.02 {
                 resetZoom(showToast: false)
             } else {
+                clampPan()
+                dispatchZoomUpdate(force: true)
                 showToast(String(format: "Zoom %.1fx", zoomScale))
             }
 
@@ -866,20 +1002,26 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handleZoomPan(_ gesture: UIPanGestureRecognizer) {
-        guard zoomScale > 1.05 else { return }
+        guard !isScreenLocked, zoomScale > 1.01 else { return }
         switch gesture.state {
         case .began:
-            panStartX = panX
-            panStartY = panY
+            gesture.setTranslation(.zero, in: gestureSurface)
 
         case .changed:
-            let translation = gesture.translation(in: gestureSurface)
+            let delta = gesture.translation(in: gestureSurface)
+            gesture.setTranslation(.zero, in: gestureSurface)
+
             let w = max(1.0, Double(gestureSurface.bounds.width))
             let h = max(1.0, Double(gestureSurface.bounds.height))
-            panX = panStartX + (Double(translation.x) / w) / zoomScale
-            panY = panStartY + (Double(translation.y) / h) / zoomScale
+            // mpv `video-pan-x/y` shifts image by `pan * scaledVideoDimension` in finger direction
+            panX += Double(delta.x) / (w * zoomScale)
+            panY += Double(delta.y) / (h * zoomScale)
             clampPan()
-            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+            dispatchZoomUpdate(force: false)
+
+        case .ended, .cancelled:
+            clampPan()
+            dispatchZoomUpdate(force: true)
 
         default:
             break
@@ -887,16 +1029,25 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func clampPan() {
-        let maxOffset = max(0.0, (zoomScale - 1.0) / (2.0 * zoomScale))
+        let maxOffset = max(0.0, 0.5 * (zoomScale - 1.0) / zoomScale)
         panX = max(-maxOffset, min(maxOffset, panX))
         panY = max(-maxOffset, min(maxOffset, panY))
+    }
+
+    private func dispatchZoomUpdate(force: Bool) {
+        let now = CACurrentMediaTime()
+        if !force && (now - lastZoomDispatchAt) < 0.016 {
+            return
+        }
+        lastZoomDispatchAt = now
+        engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
     }
 
     private func resetZoom(showToast: Bool) {
         zoomScale = 1.0
         panX = 0.0
         panY = 0.0
-        engine?.setZoom(scale: 1.0, panX: 0.0, panY: 0.0)
+        dispatchZoomUpdate(force: true)
         if showToast {
             self.showToast("Zoom 1.0x")
         }
@@ -905,21 +1056,23 @@ final class VideoPlayerViewController: UIViewController {
     // MARK: - HUD Visibility (60fps Pure Alpha)
 
     private func toggleHUD() {
+        guard !isScreenLocked else { return }
         setHUDVisible(!hudVisible)
     }
 
     private func setHUDVisible(_ visible: Bool) {
-        hudVisible = visible
-        hudContainer.isUserInteractionEnabled = visible
+        let effectiveVisible = isScreenLocked ? false : visible
+        hudVisible = effectiveVisible
+        hudContainer.isUserInteractionEnabled = effectiveVisible
         UIView.animate(
             withDuration: 0.20,
             delay: 0,
             options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]
         ) {
-            self.hudContainer.alpha = visible ? 1.0 : 0.0
+            self.hudContainer.alpha = effectiveVisible ? 1.0 : 0.0
         }
         setNeedsUpdateOfHomeIndicatorAutoHidden()
-        if visible {
+        if effectiveVisible {
             scheduleHUDAutoHide()
         } else {
             cancelHUDAutoHide()
@@ -928,9 +1081,9 @@ final class VideoPlayerViewController: UIViewController {
 
     private func scheduleHUDAutoHide() {
         cancelHUDAutoHide()
-        guard hudVisible, !isPaused, !scrubber.isScrubbing else { return }
+        guard hudVisible, !isScreenLocked, !isPaused, !scrubber.isScrubbing else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isPaused, !self.scrubber.isScrubbing else { return }
+            guard let self = self, !self.isScreenLocked, !self.isPaused, !self.scrubber.isScrubbing else { return }
             self.setHUDVisible(false)
         }
         hudAutoHideWorkItem = work
@@ -1029,16 +1182,14 @@ final class VideoPlayerViewController: UIViewController {
         scheduleHUDAutoHide()
     }
 
-    @objc private func handleLockPlaceholderTapped() {
-        showToast("Kunci layar penuh akan diaktifkan di M4")
-        scheduleHUDAutoHide()
+    @objc private func handleLockTapped() {
+        engageScreenLock()
     }
 
     @objc private func handleRotateTapped() {
-        let currentMode = OrientationLockManager.shared.mode
-        let nextMode: OrientationMode = (currentMode == .free) ? .landscape : .free
-        OrientationLockManager.shared.applyMode(nextMode, viewController: self)
-        showToast(nextMode == .landscape ? "Kunci Landscape" : "Orientasi Bebas")
+        let applied = OrientationLockManager.shared.toggleLandscapeRotation(viewController: self)
+        syncEngineUIState()
+        showToast(applied == .landscape ? "Kunci Landscape" : "Orientasi Bebas")
         scheduleHUDAutoHide()
     }
 
@@ -1125,7 +1276,6 @@ final class VideoPlayerViewController: UIViewController {
             })
         }
 
-        // Additional external subtitle files in the same Drive folder (not yet loaded)
         let unloadedExternal = folderSubs.filter { !autoLoadedExternalSubIds.contains($0.effectiveId) }
         for extSub in unloadedExternal.prefix(12) {
             sheet.addAction(UIAlertAction(title: "Muat Eksternal: \(extSub.name)", style: .default) { [weak self] _ in
@@ -1161,10 +1311,14 @@ private final class PassthroughContainerView: UIView {
     }
 }
 
-// MARK: - UIGestureRecognizerDelegate (Control Panel Isolation)
+// MARK: - UIGestureRecognizerDelegate (Control Panel & Screen Lock Isolation)
 
 extension VideoPlayerViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if isScreenLocked {
+            return false
+        }
+
         if let touchedView = touch.view {
             if touchedView is UIControl ||
                touchedView.isDescendant(of: topBar) ||
@@ -1175,8 +1329,9 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
             }
         }
 
-        // Restrict 2x long-press strictly to right 40% of screen
+        // Restrict 2x long-press strictly to right 40% and disable when zoomed so panning never conflicts
         if gestureRecognizer is UILongPressGestureRecognizer {
+            guard zoomScale <= 1.05 else { return false }
             let x = touch.location(in: gestureSurface).x
             return x >= gestureSurface.bounds.width * 0.60
         }
@@ -1185,8 +1340,11 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if isScreenLocked {
+            return false
+        }
         if gestureRecognizer is UIPanGestureRecognizer {
-            return zoomScale > 1.05
+            return zoomScale > 1.01
         }
         return true
     }

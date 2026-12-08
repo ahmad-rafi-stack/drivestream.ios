@@ -50,6 +50,8 @@ final class MPVEngine: PlayerEngine {
     private var savedPosition: Double = 0
     private var savedDuration: Double = 0
     private var activeVidTrackId: String = "auto"
+    private var persistedOrientationMode: String = "free"
+    private var persistedScreenLocked: Bool = false
     private var lastDiskFlushAt: Date = .distantPast
     private var lastTelemetryEmitAt: Date = .distantPast
 
@@ -251,6 +253,13 @@ final class MPVEngine: PlayerEngine {
     func setScrubbing(_ scrubbing: Bool) {
         commandQueue.async { [weak self] in
             self?.isScrubbing = scrubbing
+        }
+    }
+
+    func updateSessionUIState(orientationMode: String, isScreenLocked: Bool) {
+        commandQueue.async { [weak self] in
+            self?.persistedOrientationMode = orientationMode
+            self?.persistedScreenLocked = isScreenLocked
         }
     }
 
@@ -776,7 +785,10 @@ final class MPVEngine: PlayerEngine {
             if let pos = doubleVal, pos.isFinite, pos >= 0 {
                 telemetry.position = pos
                 if hasFileLoadedForGeneration && hasPlaybackRestartForGeneration && !isScrubbing && lifecycleState == .ready {
-                    savedPosition = pos
+                    // Guard against transient 0.0 ticks right after recovery seek overwriting a valid saved position (PRD §16 M4)
+                    if pos >= 0.5 || savedPosition < 1.0 {
+                        savedPosition = pos
+                    }
                     let now = Date()
                     if now.timeIntervalSince(lastDiskFlushAt) >= 10.0 {
                         persistProgressIfAllowed(sync: false)
@@ -1086,8 +1098,8 @@ final class MPVEngine: PlayerEngine {
             duration: savedDuration,
             audioTrackPref: nil,
             subTrackPref: nil,
-            orientationMode: "free",
-            isScreenLocked: false,
+            orientationMode: persistedOrientationMode,
+            isScreenLocked: persistedScreenLocked,
             updatedAt: Date()
         )
         ActiveSessionStore.shared.saveActiveSession(session, sync: sync)
