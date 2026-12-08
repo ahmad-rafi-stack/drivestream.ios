@@ -3,12 +3,21 @@ import Foundation
 import UIKit
 import UniformTypeIdentifiers
 
+enum SpikeDriveAuthMode: String, CaseIterable, Identifiable {
+    case oauthAccount = "Akun OAuth"
+    case manualToken = "Token Manual"
+
+    var id: String { rawValue }
+}
+
 final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDelegate {
     @Published var selectedRenderer: RendererOption {
         didSet {
             SpikeConfigStore.shared.selectedRendererRaw = selectedRenderer.rawValue
         }
     }
+
+    @Published var driveAuthMode: SpikeDriveAuthMode = AccountStore.shared.activeAccount != nil ? .oauthAccount : .manualToken
 
     @Published var driveFileId: String {
         didSet {
@@ -110,21 +119,20 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
         presentLocalPlayer(url: url, bookmarkData: bookmarkData, startAt: startAt)
     }
 
-    // MARK: - 0.5B Google Drive Spike
+    // MARK: - 0.5B Google Drive Spike (OAuth Active Account or Manual Token)
 
-    func playGoogleDriveSpike(startAt: Double = 0, overrideFileId: String? = nil, overrideFileName: String? = nil, overrideRenderer: RendererOption? = nil) {
+    func playGoogleDriveSpike(
+        startAt: Double = 0,
+        overrideFileId: String? = nil,
+        overrideFileName: String? = nil,
+        overrideRenderer: RendererOption? = nil,
+        overrideAccountId: String? = nil
+    ) {
         let trimmedFileId = (overrideFileId ?? driveFileId).trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFileId.isEmpty else {
             alertMessage = "Masukkan Google Drive File ID terlebih dahulu."
             return
         }
-        guard !trimmedToken.isEmpty else {
-            alertMessage = "Masukkan Access Token Google Drive terlebih dahulu."
-            return
-        }
-
-        saveAccessToken()
 
         let displayName: String
         if let name = overrideFileName, !name.isEmpty {
@@ -134,6 +142,57 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
         } else {
             displayName = "Drive (\(trimmedFileId.prefix(10))...)"
         }
+
+        let useOAuth: Bool
+        if let explicitAcc = overrideAccountId, explicitAcc != "spike-manual" {
+            useOAuth = true
+        } else {
+            useOAuth = (driveAuthMode == .oauthAccount)
+        }
+
+        if useOAuth {
+            let targetAccount: DriveAccount?
+            if let explicitAcc = overrideAccountId, explicitAcc != "spike-manual" {
+                targetAccount = AccountStore.shared.account(for: explicitAcc) ?? AccountStore.shared.activeAccount
+            } else {
+                targetAccount = AccountStore.shared.activeAccount
+            }
+
+            guard let account = targetAccount else {
+                alertMessage = "Belum ada akun Google Drive aktif. Login dulu di tab Akun atau ganti ke mode Token Manual."
+                return
+            }
+            guard !account.needsReauth else {
+                alertMessage = "Akun \(account.email) perlu login ulang di tab Akun."
+                return
+            }
+
+            let oauthProvider = AccountDriveTokenProvider(accountId: account.accountId)
+            let ref = MediaRef(
+                source: .drive(accountId: account.accountId, fileId: trimmedFileId),
+                fileName: displayName
+            )
+            let playerVC = SpikePlayerViewController(
+                item: ref,
+                renderer: overrideRenderer ?? selectedRenderer,
+                startAt: startAt,
+                securityScopedURL: nil,
+                driveTokenProvider: oauthProvider,
+                spikeTokenProvider: nil
+            ) { [weak self] in
+                self?.schedulePostDismissCounterCheck()
+            }
+            presentPlayer(playerVC)
+            return
+        }
+
+        let trimmedToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            alertMessage = "Masukkan Access Token Google Drive terlebih dahulu."
+            return
+        }
+
+        saveAccessToken()
 
         let provider = ManualSpikeTokenProvider(initialToken: trimmedToken)
         if simulateCorruptOnStart {
@@ -149,6 +208,7 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
             renderer: overrideRenderer ?? selectedRenderer,
             startAt: startAt,
             securityScopedURL: nil,
+            driveTokenProvider: provider,
             spikeTokenProvider: provider
         ) { [weak self] in
             self?.schedulePostDismissCounterCheck()
@@ -190,7 +250,8 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
                 startAt: session.position,
                 overrideFileId: session.fileId,
                 overrideFileName: session.fileName,
-                overrideRenderer: renderer
+                overrideRenderer: renderer,
+                overrideAccountId: session.accountId
             )
         }
     }

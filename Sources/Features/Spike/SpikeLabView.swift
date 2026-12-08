@@ -3,6 +3,7 @@ import SwiftUI
 struct SpikeLabView: View {
     @StateObject private var viewModel = SpikeLabViewModel()
     @ObservedObject private var activeSessionStore = ActiveSessionStore.shared
+    @ObservedObject private var accountStore = AccountStore.shared
     @ObservedObject private var metrics = SystemMetricsMonitor.shared
     @State private var showTokenPlaintext = false
 
@@ -143,9 +144,36 @@ struct SpikeLabView: View {
 
     private var driveSpikeSection: some View {
         Section(
-            header: Text("0.5B — Google Drive (Manual Token)"),
-            footer: Text("Streaming lewat mpv_stream_cb drive://spike-manual/<fileId> dengan HTTP Range 4 MiB. Token disimpan di Keychain dan disensor di log.")
+            header: Text("0.5B — Google Drive (OAuth / Manual)"),
+            footer: Text("Streaming lewat mpv_stream_cb drive://<accountId>/<fileId> dengan HTTP Range 4 MiB. Mode Akun OAuth memakai TokenManager (auto-refresh single-flight).")
         ) {
+            Picker("Sumber Token", selection: $viewModel.driveAuthMode) {
+                ForEach(SpikeDriveAuthMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(SegmentedPickerStyle())
+
+            if viewModel.driveAuthMode == .oauthAccount {
+                if let active = accountStore.activeAccount {
+                    HStack(spacing: 8) {
+                        Image(systemName: active.needsReauth ? "exclamationmark.triangle.fill" : "person.crop.circle.fill.badge.checkmark")
+                            .foregroundColor(active.needsReauth ? .red : .green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(active.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            Text(active.needsReauth ? "Perlu login ulang di tab Akun" : active.email)
+                                .font(.caption)
+                                .foregroundColor(active.needsReauth ? .red : .secondary)
+                        }
+                    }
+                } else {
+                    Text("Belum ada akun OAuth aktif. Login dulu di tab Akun.")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("Google Drive File ID")
                     .font(.caption)
@@ -166,33 +194,35 @@ struct SpikeLabView: View {
                     .disableAutocorrection(true)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Access Token (ya29...)")
+            if viewModel.driveAuthMode == .manualToken {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Access Token (ya29...)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button(showTokenPlaintext ? "Sembunyikan" : "Tampilkan") {
+                            showTokenPlaintext.toggle()
+                        }
                         .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Button(showTokenPlaintext ? "Sembunyikan" : "Tampilkan") {
-                        showTokenPlaintext.toggle()
                     }
-                    .font(.caption)
+
+                    if showTokenPlaintext {
+                        TextField("Tempel access token manual", text: $viewModel.accessToken)
+                            .font(.system(.caption, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                    } else {
+                        SecureField("Tempel access token manual", text: $viewModel.accessToken)
+                            .font(.system(.caption, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                    }
                 }
 
-                if showTokenPlaintext {
-                    TextField("Tempel access token manual", text: $viewModel.accessToken)
-                        .font(.system(.caption, design: .monospaced))
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                } else {
-                    SecureField("Tempel access token manual", text: $viewModel.accessToken)
-                        .font(.system(.caption, design: .monospaced))
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                }
+                Toggle("Mulai dengan Simulasi Token Rusak (401)", isOn: $viewModel.simulateCorruptOnStart)
+                    .font(.subheadline)
             }
-
-            Toggle("Mulai dengan Simulasi Token Rusak (401)", isOn: $viewModel.simulateCorruptOnStart)
-                .font(.subheadline)
 
             Button(action: {
                 viewModel.playGoogleDriveSpike()

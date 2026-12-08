@@ -16,6 +16,7 @@ final class SpikePlayerViewController: UIViewController {
     private let renderer: RendererOption
     private let startAt: Double
     private let securityScopedURL: URL?
+    private let driveTokenProvider: DriveTokenProvider?
     private let spikeTokenProvider: ManualSpikeTokenProvider?
     private let onDismissed: (() -> Void)?
 
@@ -58,6 +59,7 @@ final class SpikePlayerViewController: UIViewController {
         renderer: RendererOption,
         startAt: Double = 0,
         securityScopedURL: URL? = nil,
+        driveTokenProvider: DriveTokenProvider? = nil,
         spikeTokenProvider: ManualSpikeTokenProvider? = nil,
         onDismissed: (() -> Void)? = nil
     ) {
@@ -65,6 +67,7 @@ final class SpikePlayerViewController: UIViewController {
         self.renderer = renderer
         self.startAt = startAt
         self.securityScopedURL = securityScopedURL
+        self.driveTokenProvider = driveTokenProvider ?? spikeTokenProvider
         self.spikeTokenProvider = spikeTokenProvider
         self.onDismissed = onDismissed
         super.init(nibName: nil, bundle: nil)
@@ -152,7 +155,7 @@ final class SpikePlayerViewController: UIViewController {
         engine = MPVEngine(
             renderer: renderer,
             metalLayerView: initialMetal,
-            tokenProvider: spikeTokenProvider
+            tokenProvider: driveTokenProvider
         ) { [weak self] recreatedMetalView in
             self?.attachMetalView(recreatedMetalView)
         }

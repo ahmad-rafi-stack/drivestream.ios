@@ -3,6 +3,12 @@ import SwiftUI
 struct RootTabView: View {
     var body: some View {
         TabView {
+            AccountsView()
+                .tabItem {
+                    Image(systemName: "person.crop.circle.badge.checkmark")
+                    Text("Akun")
+                }
+
             SpikeLabView()
                 .tabItem {
                     Image(systemName: "play.rectangle.fill")
