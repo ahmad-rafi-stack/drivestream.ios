@@ -1,0 +1,51 @@
+name: DriveStream
+options:
+  deploymentTarget:
+    iOS: "15.0"
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    exactVersion: "1.0.0" # Verified stable LGPL release (mpv v0.41.0, FFmpeg n8.1.2, iOS 15.0+, swift-tools-version 5.9)
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    ARCHS: "arm64"
+    ONLY_ACTIVE_ARCH: NO
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGN_IDENTITY: ""
+    GDRIVE_CLIENT_ID: ""
+targets:
+  DriveStream:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    scheme: {}
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rafi.drivestream
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: DriveStream
+        GDriveClientID: $(GDRIVE_CLIENT_ID)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+    dependencies:
+      - package: MPVKit
+        product: MPVKit

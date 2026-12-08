@@ -1,0 +1,234 @@
+name: Build DriveStream IPA
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight Check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run preflight validation
+        run: python3 scripts/preflight.py
+
+  build:
+    name: Build & Sign IPA (macOS)
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    concurrency:
+      group: build-ipa-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode with fallback chain
+        run: |
+          set -euo pipefail
+          XCODE_PATH=""
+
+          if [ -d "/Applications/Xcode_16.4.app" ]; then
+            XCODE_PATH="/Applications/Xcode_16.4.app"
+          fi
+
+          if [ -z "$XCODE_PATH" ]; then
+            CANDIDATE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$CANDIDATE" ] && [ -d "$CANDIDATE" ]; then
+              XCODE_PATH="$CANDIDATE"
+            fi
+          fi
+
+          if [ -z "$XCODE_PATH" ]; then
+            CANDIDATE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$CANDIDATE" ] && [ -d "$CANDIDATE" ]; then
+              XCODE_PATH="$CANDIDATE"
+            fi
+          fi
+
+          if [ -z "$XCODE_PATH" ] && [ -d "/Applications/Xcode.app" ]; then
+            XCODE_PATH="/Applications/Xcode.app"
+          fi
+
+          if [ -z "$XCODE_PATH" ]; then
+            echo "::error::No usable Xcode installation found in /Applications"
+            ls -la /Applications
+            exit 1
+          fi
+
+          echo "Selected Xcode: $XCODE_PATH"
+          sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Install build tools (xcodegen, ldid)
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          xcodegen --version
+          command -v ldid
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Build unsigned iOS app
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/SourcePackages build/DerivedData
+          xcodebuild \
+            -project DriveStream.xcodeproj \
+            -scheme DriveStream \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            GDRIVE_CLIENT_ID="${GDRIVE_CLIENT_ID:-}" \
+            build
+
+      - name: Fake-sign with ldid and verify entitlements
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DriveStream.app"
+          MAIN_BIN="$APP_PATH/DriveStream"
+          ENTITLEMENTS="Signing/DriveStream.entitlements"
+
+          if [ ! -d "$APP_PATH" ] || [ ! -f "$MAIN_BIN" ]; then
+            echo "::error::Built app binary not found at $MAIN_BIN"
+            exit 1
+          fi
+
+          rm -rf "$APP_PATH/_CodeSignature"
+
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            echo "Signing embedded dynamic frameworks and dylibs..."
+            find "$APP_PATH/Frameworks" -maxdepth 2 -type f -name "*.dylib" | while IFS= read -r dylib; do
+              echo "  ldid -S $dylib"
+              ldid -S "$dylib"
+            done
+            find "$APP_PATH/Frameworks" -maxdepth 1 -type d -name "*.framework" | while IFS= read -r fw; do
+              fw_name=$(basename "$fw" .framework)
+              if [ -f "$fw/$fw_name" ]; then
+                rm -rf "$fw/_CodeSignature"
+                echo "  ldid -S $fw/$fw_name"
+                ldid -S "$fw/$fw_name"
+              fi
+            done
+          else
+            echo "No embedded Frameworks directory found."
+          fi
+
+          echo "Signing main binary with $ENTITLEMENTS..."
+          ldid -S"$ENTITLEMENTS" "$MAIN_BIN"
+
+          echo "Verifying embedded entitlements via ldid -e..."
+          DUMP_FILE="build/entitlements_dump.plist"
+          ldid -e "$MAIN_BIN" > "$DUMP_FILE"
+          cat "$DUMP_FILE"
+
+          python3 - "$DUMP_FILE" <<'PY'
+          import plistlib
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "rb") as f:
+              data = plistlib.load(f)
+
+          expected_app_id = "A7X9K2M4P1.com.rafi.drivestream"
+          expected_team_id = "A7X9K2M4P1"
+
+          errors = []
+          if data.get("application-identifier") != expected_app_id:
+              errors.append(f"application-identifier mismatch: {data.get('application-identifier')!r}")
+          if data.get("com.apple.developer.team-identifier") != expected_team_id:
+              errors.append(f"com.apple.developer.team-identifier mismatch: {data.get('com.apple.developer.team-identifier')!r}")
+          groups = data.get("keychain-access-groups")
+          if not isinstance(groups, list) or expected_app_id not in groups:
+              errors.append(f"keychain-access-groups mismatch: {groups!r}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+
+          print("PASS: All 3 required TrollStore entitlements verified via ldid -e.")
+          PY
+
+      - name: Package IPA and report diagnostics
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DriveStream.app"
+          MAIN_BIN="$APP_PATH/DriveStream"
+
+          rm -rf build/Payload build/DriveStream.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -r -q DriveStream.ipa Payload)
+
+          echo "=== otool -L DriveStream ==="
+          OTOOL_OUT=$(otool -L "$MAIN_BIN")
+          echo "$OTOOL_OUT"
+
+          echo "=== Embedded Frameworks ==="
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            ls -lh "$APP_PATH/Frameworks"
+          else
+            echo "(none)"
+          fi
+
+          APP_SIZE=$(du -sh "$APP_PATH" | awk '{print $1}')
+          IPA_SIZE_HUMAN=$(ls -lh build/DriveStream.ipa | awk '{print $5}')
+          IPA_SIZE_BYTES=$(stat -f%z build/DriveStream.ipa)
+
+          echo "=== Artifact Sizes ==="
+          echo "DriveStream.app: $APP_SIZE"
+          echo "DriveStream.ipa: $IPA_SIZE_HUMAN ($IPA_SIZE_BYTES bytes)"
+
+          {
+            echo "## DriveStream Build Diagnostics"
+            echo "- **App size:** \`$APP_SIZE\`"
+            echo "- **IPA size:** \`$IPA_SIZE_HUMAN\` (\`$IPA_SIZE_BYTES\` bytes)"
+            echo "- **Entitlements (\`ldid -e\`):** Verified (3/3 keys)"
+            echo ""
+            echo "### \`otool -L DriveStream\`"
+            echo '```text'
+            echo "$OTOOL_OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload DriveStream.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: DriveStream.ipa
+          path: build/DriveStream.ipa
+          retention-days: 14
