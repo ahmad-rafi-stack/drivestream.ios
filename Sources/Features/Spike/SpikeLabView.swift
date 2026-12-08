@@ -52,7 +52,7 @@ struct SpikeLabView: View {
                         .foregroundColor(.orange)
                         .font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Lanjutkan \(session.fileName)")
+                        Text("Lanjutkan \(SpikePlayerViewController.decodeDisplayName(session.fileName))")
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(2)
                         Text("Posisi \(SpikePlayerViewController.formatClock(session.position)) • \(session.renderer)")

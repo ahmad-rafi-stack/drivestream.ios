@@ -180,26 +180,52 @@ final class SpikePlayerViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        videoContainerView.frame = view.bounds
-        currentMetalView?.frame = videoContainerView.bounds
+        currentMetalView?.syncDrawableSize(reason: "viewDidLayoutSubviews")
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.view.layoutIfNeeded()
+            self?.currentMetalView?.syncDrawableSize(reason: "viewWillTransition.alongside")
+        }, completion: { [weak self] _ in
+            self?.view.layoutIfNeeded()
+            self?.currentMetalView?.syncDrawableSize(reason: "viewWillTransition.completion")
+        })
     }
 
     // MARK: - View Setup
 
     private func setupVideoContainer() {
-        videoContainerView.frame = view.bounds
-        videoContainerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        videoContainerView.translatesAutoresizingMaskIntoConstraints = false
         videoContainerView.backgroundColor = .black
         videoContainerView.isUserInteractionEnabled = false
         view.addSubview(videoContainerView)
+        NSLayoutConstraint.activate([
+            videoContainerView.topAnchor.constraint(equalTo: view.topAnchor),
+            videoContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            videoContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            videoContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
     }
 
     private func attachMetalView(_ metalView: MetalLayerView) {
+        currentMetalView?.onDrawableSizeChanged = nil
         currentMetalView?.removeFromSuperview()
         currentMetalView = metalView
-        metalView.frame = videoContainerView.bounds
-        metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        metalView.translatesAutoresizingMaskIntoConstraints = false
+        metalView.onDrawableSizeChanged = { [weak self] newSize in
+            self?.engine?.notifyDrawableSizeChanged(newSize)
+        }
         videoContainerView.addSubview(metalView)
+        NSLayoutConstraint.activate([
+            metalView.topAnchor.constraint(equalTo: videoContainerView.topAnchor),
+            metalView.bottomAnchor.constraint(equalTo: videoContainerView.bottomAnchor),
+            metalView.leadingAnchor.constraint(equalTo: videoContainerView.leadingAnchor),
+            metalView.trailingAnchor.constraint(equalTo: videoContainerView.trailingAnchor)
+        ])
+        view.layoutIfNeeded()
+        metalView.syncDrawableSize(reason: "attachMetalView")
     }
 
     private func setupTapGesture() {
@@ -230,7 +256,7 @@ final class SpikePlayerViewController: UIViewController {
         let subBtn = makeBarButton(title: "Sub", action: #selector(handleSubTracksTapped))
         let hudBtn = makeBarButton(title: "HUD", action: #selector(handleToggleHUDTapped))
 
-        titleLabel.text = item.fileName
+        titleLabel.text = Self.decodeDisplayName(item.fileName)
         titleLabel.textColor = .white
         titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingMiddle
@@ -663,6 +689,14 @@ final class SpikePlayerViewController: UIViewController {
             popover.permittedArrowDirections = []
         }
         present(sheet, animated: true)
+    }
+
+    static func decodeDisplayName(_ name: String) -> String {
+        let firstPass = name.removingPercentEncoding ?? name
+        if firstPass.contains("%"), let secondPass = firstPass.removingPercentEncoding {
+            return secondPass
+        }
+        return firstPass
     }
 
     static func formatClock(_ seconds: Double) -> String {

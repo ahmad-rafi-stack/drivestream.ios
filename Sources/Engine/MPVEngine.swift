@@ -60,6 +60,12 @@ final class MPVEngine: PlayerEngine {
     private var hasAttemptedRecreateOnRecovery: Bool = false
     private var audioObservers: [NSObjectProtocol] = []
 
+    // Rotation / external resize sync for MoltenVK (`context_moltenvk.m` only reads drawableSize in reconfig)
+    private var lastAppliedDrawableSize: (width: Int, height: Int) = (0, 0)
+    private var resizeDebounceWorkItem: DispatchWorkItem?
+    private var resizeCropResetWorkItem: DispatchWorkItem?
+    private var pendingResizeCropReset: Bool = false
+
     init(
         renderer: RendererOption = .gpuNext,
         metalLayerView: MetalLayerView = MetalLayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180)),
@@ -69,6 +75,10 @@ final class MPVEngine: PlayerEngine {
         self.renderer = renderer
         self.metalLayerView = metalLayerView
         self.currentMetalLayer = metalLayerView.metalLayer
+        self.lastAppliedDrawableSize = (
+            Int(metalLayerView.metalLayer.drawableSize.width.rounded()),
+            Int(metalLayerView.metalLayer.drawableSize.height.rounded())
+        )
         self.tokenProvider = tokenProvider
         self.onMetalViewRecreated = onMetalViewRecreated
 
@@ -242,6 +252,64 @@ final class MPVEngine: PlayerEngine {
         commandQueue.async { [weak self] in
             self?.isScrubbing = scrubbing
         }
+    }
+
+    /// Notifies mpv/MoltenVK that `CAMetalLayer.drawableSize` changed (e.g. Portrait <-> Landscape rotation).
+    /// Because MPVKit's `context_moltenvk.m` only re-reads `layer.drawableSize` inside `moltenvk_reconfig`,
+    /// nudging `video-crop` (UPDATE_IMGPAR) triggers a fast, hwdec-preserving `vo_reconfig2` both when playing and paused.
+    func notifyDrawableSizeChanged(_ size: CGSize) {
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        guard w > 1, h > 1 else { return }
+
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            let previous = self.lastAppliedDrawableSize
+            self.lastAppliedDrawableSize = (w, h)
+
+            guard previous.width > 0, previous.height > 0 else { return }
+            guard previous.width != w || previous.height != h else { return }
+            guard self.mpvHandle != nil,
+                  self.hasFileLoadedForGeneration,
+                  self.lifecycleState != .background else {
+                return
+            }
+
+            self.resizeDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
+            }
+            self.resizeDebounceWorkItem = work
+            self.commandQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
+        }
+    }
+
+    private func triggerMoltenVKReconfigOnCommandQueue(targetWidth: Int, targetHeight: Int) {
+        guard !isShutDown,
+              let handle = mpvHandle,
+              hasFileLoadedForGeneration,
+              lifecycleState != .background else {
+            return
+        }
+
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "MPVEngine",
+            "Triggering MoltenVK VO reconfig for new drawableSize=\(targetWidth)x\(targetHeight)"
+        )
+        pendingResizeCropReset = true
+        setPropertyStringAsync(handle, "video-crop", "0x0+1+0")
+
+        resizeCropResetWorkItem?.cancel()
+        let resetWork = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isShutDown, let h = self.mpvHandle else { return }
+            if self.pendingResizeCropReset {
+                self.pendingResizeCropReset = false
+                self.setPropertyStringAsync(h, "video-crop", "")
+            }
+        }
+        resizeCropResetWorkItem = resetWork
+        commandQueue.asyncAfter(deadline: .now() + 0.25, execute: resetWork)
     }
 
     func retryCurrentItem() {
@@ -569,6 +637,24 @@ final class MPVEngine: PlayerEngine {
                 self.emitEvent(.fileLoaded(generation: gen))
             }
 
+        case MPV_EVENT_VIDEO_RECONFIG:
+            commandQueue.async { [weak self] in
+                guard let self = self, !self.isShutDown, let h = self.mpvHandle else { return }
+                let osdW = Self.getPropertyString(h, "osd-width") ?? "?"
+                let osdH = Self.getPropertyString(h, "osd-height") ?? "?"
+                DiagnosticLogger.shared.log(
+                    .info,
+                    category: "MPVEngine",
+                    "MPV_EVENT_VIDEO_RECONFIG | osd=\(osdW)x\(osdH) pendingCropReset=\(self.pendingResizeCropReset)"
+                )
+                if self.pendingResizeCropReset {
+                    self.pendingResizeCropReset = false
+                    self.resizeCropResetWorkItem?.cancel()
+                    self.resizeCropResetWorkItem = nil
+                    self.setPropertyStringAsync(h, "video-crop", "")
+                }
+            }
+
         case MPV_EVENT_PLAYBACK_RESTART:
             commandQueue.async { [weak self] in
                 guard let self = self, !self.isShutDown else { return }
@@ -894,6 +980,10 @@ final class MPVEngine: PlayerEngine {
             self.metalLayerView = newView
             self.currentMetalLayer = newView.metalLayer
             self.onMetalViewRecreated?(newView)
+            self.lastAppliedDrawableSize = (
+                Int(newView.metalLayer.drawableSize.width.rounded()),
+                Int(newView.metalLayer.drawableSize.height.rounded())
+            )
         }
 
         initializeMPVOnCommandQueue()
@@ -922,6 +1012,11 @@ final class MPVEngine: PlayerEngine {
             }
 
             self.isShutDown = true
+            self.resizeDebounceWorkItem?.cancel()
+            self.resizeDebounceWorkItem = nil
+            self.resizeCropResetWorkItem?.cancel()
+            self.resizeCropResetWorkItem = nil
+            self.pendingResizeCropReset = false
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.destroyHandleOnCommandQueue()
             self.setLifecycleStateOnCommandQueue(.idle)

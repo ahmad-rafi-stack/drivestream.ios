@@ -37,7 +37,7 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
         self.driveFileId = SpikeConfigStore.shared.driveFileId
         self.driveFileName = SpikeConfigStore.shared.driveFileName
         self.accessToken = SpikeConfigStore.shared.loadAccessToken()
-        self.lastLocalFileName = SpikeConfigStore.shared.lastLocalFileName
+        self.lastLocalFileName = SpikeConfigStore.shared.lastLocalFileName.map { SpikePlayerViewController.decodeDisplayName($0) }
         super.init()
         refreshInstanceCounters()
     }
@@ -98,11 +98,12 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
             url.stopAccessingSecurityScopedResource()
         }
 
-        SpikeConfigStore.shared.lastLocalFileName = url.lastPathComponent
+        let displayName = SpikePlayerViewController.decodeDisplayName(url.lastPathComponent)
+        SpikeConfigStore.shared.lastLocalFileName = displayName
         if let bookmarkData = bookmarkData {
             SpikeConfigStore.shared.lastLocalBookmarkData = bookmarkData
         }
-        lastLocalFileName = url.lastPathComponent
+        lastLocalFileName = displayName
 
         let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: url.path)
         let startAt = savedRecord?.position ?? 0
@@ -208,7 +209,7 @@ final class SpikeLabViewModel: NSObject, ObservableObject, UIDocumentPickerDeleg
     ) {
         let ref = MediaRef(
             source: .localFile(url),
-            fileName: url.lastPathComponent,
+            fileName: SpikePlayerViewController.decodeDisplayName(url.lastPathComponent),
             localBookmarkData: bookmarkData
         )
         let playerVC = SpikePlayerViewController(
