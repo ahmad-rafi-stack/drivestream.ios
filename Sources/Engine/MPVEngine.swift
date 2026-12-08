@@ -162,6 +162,14 @@ final class MPVEngine: PlayerEngine {
         }
     }
 
+    func setVolume(_ percent: Double) {
+        let clamped = max(0.0, min(100.0, percent))
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            self.setPropertyDoubleAsync(handle, "volume", clamped)
+        }
+    }
+
     func tracks() -> [MediaTrack] {
         stateLock.lock()
         defer { stateLock.unlock() }

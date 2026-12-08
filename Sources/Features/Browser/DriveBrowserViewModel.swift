@@ -39,6 +39,9 @@ final class DriveBrowserViewModel: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var lastLoadedAccountId: String?
 
+    // Unfiltered folder items (includes subtitles so FolderPlaylistLoader can auto-detect external subs!)
+    private var rawLoadedItems: [DriveItem] = []
+
     // In-memory folder cache for instant back/breadcrumb navigation (cleared on pull-to-refresh or account switch)
     private var folderCache: [String: DriveListPage] = [:]
     // Snapshot of current folder items before entering search for instant 0ms restore when search is cleared
@@ -74,6 +77,19 @@ final class DriveBrowserViewModel: ObservableObject {
                 self?.handleDebouncedSearchText(trimmedQuery)
             }
             .store(in: &cancellables)
+
+        // Re-filter visible items immediately whenever hidden folders change in Settings or Browser
+        HiddenFoldersStore.shared.$hiddenFolders
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.reapplyVisibleFilter()
+            }
+            .store(in: &cancellables)
+    }
+
+    func hideFolder(_ item: DriveItem) {
+        guard item.isFolder, let accId = AccountStore.shared.activeAccount?.accountId else { return }
+        HiddenFoldersStore.shared.hideFolder(accountId: accId, folderId: item.effectiveId, name: item.name)
     }
 
     func onAppear() {
@@ -161,6 +177,7 @@ final class DriveBrowserViewModel: ObservableObject {
     func reloadCurrentView(clearExistingItems: Bool = false) {
         loadTask?.cancel()
         if clearExistingItems {
+            rawLoadedItems = []
             items = []
             nextPageToken = nil
             hasMorePages = false
@@ -225,7 +242,7 @@ final class DriveBrowserViewModel: ObservableObject {
         }
 
         if activeSearchQuery == nil {
-            preSearchSnapshot = DriveListPage(items: items, nextPageToken: nextPageToken)
+            preSearchSnapshot = DriveListPage(items: rawLoadedItems, nextPageToken: nextPageToken)
         }
 
         guard activeSearchQuery != trimmedQuery else { return }
@@ -273,9 +290,26 @@ final class DriveBrowserViewModel: ObservableObject {
     }
 
     private func applyLoadedPage(_ page: DriveListPage) {
-        items = applyClientFallbackSortIfNeeded(page.items)
+        rawLoadedItems = applyClientFallbackSortIfNeeded(page.items)
+        items = filterVisibleMediaItems(rawLoadedItems)
         nextPageToken = page.nextPageToken
         hasMorePages = (page.nextPageToken != nil)
+    }
+
+    private func reapplyVisibleFilter() {
+        items = filterVisibleMediaItems(rawLoadedItems)
+    }
+
+    /// Displays ONLY Folders (excluding hidden folders), Videos, and Photos in Browser UI.
+    /// Subtitle files remain in `rawLoadedItems` for `FolderPlaylistLoader` auto-detection.
+    private func filterVisibleMediaItems(_ list: [DriveItem]) -> [DriveItem] {
+        let accId = AccountStore.shared.activeAccount?.accountId ?? ""
+        return list.filter { item in
+            if item.isFolder {
+                return !HiddenFoldersStore.shared.isHidden(accountId: accId, folderId: item.effectiveId)
+            }
+            return item.isVideo || item.isImage
+        }
     }
 
     // MARK: - Private Loading Implementation
@@ -366,8 +400,8 @@ final class DriveBrowserViewModel: ObservableObject {
             let page = try await fetchPage(accountId: account.accountId, pageToken: token)
             guard !Task.isCancelled else { return }
 
-            var existingIds = Set(items.map { $0.id })
-            var merged = items
+            var existingIds = Set(rawLoadedItems.map { $0.id })
+            var merged = rawLoadedItems
             for newItem in page.items where !existingIds.contains(newItem.id) {
                 existingIds.insert(newItem.id)
                 merged.append(newItem)
@@ -437,22 +471,22 @@ final class DriveBrowserViewModel: ObservableObject {
 
     private func presentVideoPlayer(item: DriveItem, account: DriveAccount) {
         guard let presenter = Self.topViewController() else { return }
-        let renderer = RendererOption(rawValue: SpikeConfigStore.shared.selectedRendererRaw) ?? .gpuNext
         let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: account.accountId, fileId: item.effectiveId)
         let startAt = (savedRecord?.isWatched == true) ? 0 : (savedRecord?.position ?? 0)
 
+        let sourceItems = isSearching ? (preSearchSnapshot?.items ?? rawLoadedItems) : rawLoadedItems
         let playlistLoader = FolderPlaylistLoader(
             accountId: account.accountId,
             folderId: currentFolder.id,
             sortOption: sortOption,
-            initialItems: isSearching ? (preSearchSnapshot?.items ?? items) : items,
+            initialItems: sourceItems,
             initialNextPageToken: isSearching ? preSearchSnapshot?.nextPageToken : nextPageToken
         )
 
         let playerVC = VideoPlayerViewController(
             video: item,
             accountId: account.accountId,
-            renderer: renderer,
+            renderer: .gpuNext,
             startAt: startAt,
             playlistLoader: playlistLoader
         )

@@ -1,0 +1,107 @@
+import Combine
+import Foundation
+
+struct HiddenFolderRecord: Codable, Equatable, Identifiable {
+    let accountId: String
+    let folderId: String
+    let folderName: String
+    let hiddenAt: Date
+
+    var id: String { "\(accountId)::\(folderId)" }
+}
+
+/// Locally hides non-media Drive folders per account without modifying Google Drive.
+final class HiddenFoldersStore: ObservableObject {
+    static let shared = HiddenFoldersStore()
+
+    @Published private(set) var hiddenFolders: [HiddenFolderRecord] = []
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.rafi.drivestream.hiddenfolders", qos: .utility)
+    private let fileURL: URL
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+    private var hiddenIdSet: Set<String> = []
+
+    private init() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("Persistence", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        fileURL = dir.appendingPathComponent("hidden_folders.json")
+
+        encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? decoder.decode([HiddenFolderRecord].self, from: data) {
+            hiddenFolders = decoded
+            hiddenIdSet = Set(decoded.map { $0.id })
+        }
+    }
+
+    func isHidden(accountId: String, folderId: String) -> Bool {
+        let key = "\(accountId)::\(folderId)"
+        lock.lock()
+        defer { lock.unlock() }
+        return hiddenIdSet.contains(key)
+    }
+
+    func hiddenFolders(for accountId: String) -> [HiddenFolderRecord] {
+        lock.lock()
+        let list = hiddenFolders.filter { $0.accountId == accountId }
+        lock.unlock()
+        return list.sorted { $0.folderName.localizedStandardCompare($1.folderName) == .orderedAscending }
+    }
+
+    func hideFolder(accountId: String, folderId: String, name: String) {
+        let key = "\(accountId)::\(folderId)"
+        lock.lock()
+        guard !hiddenIdSet.contains(key) else {
+            lock.unlock()
+            return
+        }
+        let record = HiddenFolderRecord(
+            accountId: accountId,
+            folderId: folderId,
+            folderName: name,
+            hiddenAt: Date()
+        )
+        var updated = hiddenFolders
+        updated.append(record)
+        hiddenIdSet.insert(key)
+        lock.unlock()
+
+        persistAndPublish(updated)
+        DiagnosticLogger.shared.log(.info, category: "HiddenFolders", "Hid folder '\(name)' (\(folderId))")
+    }
+
+    func unhideFolder(accountId: String, folderId: String) {
+        let key = "\(accountId)::\(folderId)"
+        lock.lock()
+        hiddenIdSet.remove(key)
+        let updated = hiddenFolders.filter { $0.id != key }
+        lock.unlock()
+
+        persistAndPublish(updated)
+        DiagnosticLogger.shared.log(.info, category: "HiddenFolders", "Unhid folder \(folderId)")
+    }
+
+    private func persistAndPublish(_ updated: [HiddenFolderRecord]) {
+        queue.async { [encoder, fileURL] in
+            if let data = try? encoder.encode(updated) {
+                try? data.write(to: fileURL, options: .atomic)
+            }
+        }
+        if Thread.isMainThread {
+            hiddenFolders = updated
+        } else {
+            DispatchQueue.main.async {
+                self.hiddenFolders = updated
+            }
+        }
+    }
+}

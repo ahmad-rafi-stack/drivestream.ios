@@ -34,34 +34,42 @@ final class FolderPlaylistLoader {
         fetchRemainingTask?.cancel()
     }
 
-    /// Loads any remaining pages from Google Drive in the background so Prev/Next covers the entire folder (> 200 items).
+    /// Loads folder pages in background (either initial page when launched from Home, or remaining pages from Browser).
     func loadRemainingPagesIfNeeded() {
-        guard nextPageToken != nil, fetchRemainingTask == nil else { return }
+        guard fetchRemainingTask == nil else { return }
+        let needsInitialFetch = allItems.isEmpty && !folderId.isEmpty
+        guard needsInitialFetch || nextPageToken != nil else { return }
+
         fetchRemainingTask = Task { [weak self] in
             guard let self = self else { return }
-            while let token = self.nextPageToken, !token.isEmpty, !Task.isCancelled {
+            var currentToken = self.nextPageToken
+            var isFirst = needsInitialFetch
+
+            while (isFirst || (currentToken != nil && !currentToken!.isEmpty)), !Task.isCancelled {
                 do {
                     let page = try await DriveAPIClient.shared.listFolder(
                         accountId: self.accountId,
                         folderId: self.folderId,
                         sort: self.sortOption,
                         pageSize: 500,
-                        pageToken: token
+                        pageToken: isFirst ? nil : currentToken
                     )
+                    isFirst = false
                     guard !Task.isCancelled else { return }
                     var existingIds = Set(self.allItems.map { $0.id })
                     for item in page.items where !existingIds.contains(item.id) {
                         existingIds.insert(item.id)
                         self.allItems.append(item)
                     }
-                    self.nextPageToken = page.nextPageToken
+                    currentToken = page.nextPageToken
+                    self.nextPageToken = currentToken
                     self.rebuildFilteredLists()
                     self.onPlaylistUpdated?()
                 } catch {
                     DiagnosticLogger.shared.log(
                         .warning,
                         category: "Playlist",
-                        "Failed fetching remaining folder pages: \(error.localizedDescription)"
+                        "Failed fetching folder pages: \(error.localizedDescription)"
                     )
                     break
                 }

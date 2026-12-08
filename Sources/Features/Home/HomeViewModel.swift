@@ -1,0 +1,157 @@
+import Foundation
+import UIKit
+
+@MainActor
+final class HomeViewModel: ObservableObject {
+    @Published var errorMessage: String?
+
+    private var hasHandledAutoReopenOnLaunch = false
+
+    func handleAppearIfNeeded() {
+        ActiveSessionStore.shared.reloadActiveSession()
+
+        guard !hasHandledAutoReopenOnLaunch else { return }
+        hasHandledAutoReopenOnLaunch = true
+
+        if AppPreferences.shared.autoReopenPlayerAfterJetsam,
+           let session = ActiveSessionStore.shared.activeSession,
+           session.sourceKind == .googleDrive {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.resumeJetsamSession(session)
+            }
+        }
+    }
+
+    func resumeJetsamSession(_ session: ActivePlayerSession) {
+        guard session.sourceKind == .googleDrive else {
+            ActiveSessionStore.shared.clearActiveSession(sync: false)
+            return
+        }
+        guard let account = AccountStore.shared.account(for: session.accountId) ?? AccountStore.shared.activeAccount else {
+            errorMessage = "Akun Google Drive untuk sesi ini tidak ditemukan."
+            return
+        }
+        guard !account.needsReauth else {
+            errorMessage = "Akun \(account.email) perlu login ulang di tab Pengaturan."
+            return
+        }
+
+        let item = DriveItem(
+            id: session.fileId,
+            name: session.fileName,
+            mimeType: "video/x-matroska",
+            size: nil,
+            modifiedTime: nil,
+            modifiedDate: nil,
+            thumbnailLink: nil,
+            parents: session.parentFolderId.map { [$0] } ?? [],
+            shortcutDetails: nil,
+            videoMediaMetadata: nil
+        )
+
+        let playlistLoader: FolderPlaylistLoader? = session.parentFolderId.map { folderId in
+            FolderPlaylistLoader(
+                accountId: account.accountId,
+                folderId: folderId,
+                sortOption: .nameNatural,
+                initialItems: [],
+                initialNextPageToken: nil
+            )
+        }
+
+        presentPlayer(
+            item: item,
+            accountId: account.accountId,
+            startAt: session.position,
+            playlistLoader: playlistLoader,
+            restoreOrientationMode: session.orientationMode,
+            restoreScreenLocked: session.isScreenLocked
+        )
+    }
+
+    func dismissJetsamBanner() {
+        ActiveSessionStore.shared.clearActiveSession(sync: false)
+    }
+
+    func openWatchRecord(_ record: WatchRecord) {
+        guard let account = AccountStore.shared.account(for: record.accountId) ?? AccountStore.shared.activeAccount else {
+            errorMessage = "Akun Google Drive untuk riwayat ini tidak ditemukan."
+            return
+        }
+        guard !account.needsReauth else {
+            errorMessage = "Akun \(account.email) perlu login ulang di tab Pengaturan."
+            return
+        }
+
+        let item = DriveItem(
+            id: record.fileId,
+            name: record.fileName,
+            mimeType: "video/x-matroska",
+            size: nil,
+            modifiedTime: nil,
+            modifiedDate: nil,
+            thumbnailLink: nil,
+            parents: record.parentFolderId.map { [$0] } ?? [],
+            shortcutDetails: nil,
+            videoMediaMetadata: nil
+        )
+
+        let playlistLoader: FolderPlaylistLoader? = record.parentFolderId.map { folderId in
+            FolderPlaylistLoader(
+                accountId: account.accountId,
+                folderId: folderId,
+                sortOption: .nameNatural,
+                initialItems: [],
+                initialNextPageToken: nil
+            )
+        }
+
+        let startAt = record.isWatched ? 0 : record.position
+        presentPlayer(
+            item: item,
+            accountId: account.accountId,
+            startAt: startAt,
+            playlistLoader: playlistLoader,
+            restoreOrientationMode: nil,
+            restoreScreenLocked: false
+        )
+    }
+
+    func deleteRecord(_ record: WatchRecord) {
+        ActiveSessionStore.shared.deleteWatchRecord(accountId: record.accountId, fileId: record.fileId)
+    }
+
+    private func presentPlayer(
+        item: DriveItem,
+        accountId: String,
+        startAt: Double,
+        playlistLoader: FolderPlaylistLoader?,
+        restoreOrientationMode: String?,
+        restoreScreenLocked: Bool
+    ) {
+        guard let presenter = Self.topViewController() else { return }
+        let playerVC = VideoPlayerViewController(
+            video: item,
+            accountId: accountId,
+            renderer: .gpuNext,
+            startAt: startAt,
+            playlistLoader: playlistLoader,
+            restoreOrientationMode: restoreOrientationMode,
+            restoreScreenLocked: restoreScreenLocked
+        )
+        presenter.present(playerVC, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+
+        var current = keyWindow?.rootViewController
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+}

@@ -80,20 +80,3 @@ enum OAuthError: LocalizedError {
         }
     }
 }
-
-struct ParallelRefreshTestReport: Equatable {
-    let accountId: String
-    let accountEmail: String
-    let requestCount: Int
-    let succeededCount: Int
-    let failedCount: Int
-    let actualRefreshHTTPCount: Int
-    let uniqueAccessTokenCount: Int
-    let durationMs: Int
-    let errorSummary: String?
-    let testedAt: Date
-
-    var passedSingleFlight: Bool {
-        return succeededCount == requestCount && actualRefreshHTTPCount == 1 && failedCount == 0
-    }
-}

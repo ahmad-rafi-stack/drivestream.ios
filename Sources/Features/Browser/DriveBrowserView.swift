@@ -3,6 +3,7 @@ import SwiftUI
 struct DriveBrowserView: View {
     @StateObject private var viewModel = DriveBrowserViewModel()
     @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var sessionStore = ActiveSessionStore.shared
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 10),
@@ -290,16 +291,36 @@ struct DriveBrowserView: View {
     }
 
     private var listView: some View {
-        List {
+        let activeAccountId = accountStore.activeAccount?.accountId ?? ""
+        return List {
             ForEach(viewModel.items) { item in
-                // Native List Button preserves iOS 15 touch highlight; DriveListRowView sets explicit .primary/.secondary colors.
+                let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
                 Button(action: {
                     viewModel.handleItemTap(item)
                 }) {
                     DriveListRowView(
                         item: item,
-                        accountId: accountStore.activeAccount?.accountId ?? ""
+                        accountId: activeAccountId,
+                        watchRecord: record
                     )
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if item.isFolder {
+                        Button(role: .destructive) {
+                            viewModel.hideFolder(item)
+                        } label: {
+                            Label("Sembunyikan", systemImage: "eye.slash")
+                        }
+                    }
+                }
+                .contextMenu {
+                    if item.isFolder {
+                        Button(role: .destructive) {
+                            viewModel.hideFolder(item)
+                        } label: {
+                            Label("Sembunyikan Folder", systemImage: "eye.slash")
+                        }
+                    }
                 }
                 .onAppear {
                     viewModel.loadMoreIfNeeded(currentItem: item)
@@ -325,18 +346,30 @@ struct DriveBrowserView: View {
     }
 
     private var gridView: some View {
-        ScrollView {
+        let activeAccountId = accountStore.activeAccount?.accountId ?? ""
+        return ScrollView {
             LazyVGrid(columns: gridColumns, spacing: 12) {
                 ForEach(viewModel.items) { item in
+                    let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
                     Button(action: {
                         viewModel.handleItemTap(item)
                     }) {
                         DriveGridCellView(
                             item: item,
-                            accountId: accountStore.activeAccount?.accountId ?? ""
+                            accountId: activeAccountId,
+                            watchRecord: record
                         )
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .contextMenu {
+                        if item.isFolder {
+                            Button(role: .destructive) {
+                                viewModel.hideFolder(item)
+                            } label: {
+                                Label("Sembunyikan Folder", systemImage: "eye.slash")
+                            }
+                        }
+                    }
                     .onAppear {
                         viewModel.loadMoreIfNeeded(currentItem: item)
                     }
@@ -367,7 +400,7 @@ struct DriveBrowserView: View {
                 .foregroundColor(.secondary)
             Text("Belum Ada Akun Google Drive")
                 .font(.headline)
-            Text("Buka tab Akun di bawah untuk menautkan akun Google Drive kamu.")
+            Text("Buka tab Pengaturan di bawah untuk menautkan akun Google Drive kamu.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -382,6 +415,7 @@ struct DriveBrowserView: View {
 private struct DriveListRowView: View {
     let item: DriveItem
     let accountId: String
+    let watchRecord: WatchRecord?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -423,11 +457,21 @@ private struct DriveListRowView: View {
                         }
                     }
                 }
+
+                if let rec = watchRecord, !rec.isWatched, rec.progressFraction > 0.01 {
+                    ProgressView(value: rec.progressFraction)
+                        .tint(.accentColor)
+                        .frame(maxWidth: 160)
+                }
             }
 
             Spacer(minLength: 4)
 
-            if item.isFolder {
+            if let rec = watchRecord, rec.isWatched {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundColor(.green)
+            } else if item.isFolder {
                 Image(systemName: "chevron.right")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -442,6 +486,7 @@ private struct DriveListRowView: View {
 private struct DriveGridCellView: View {
     let item: DriveItem
     let accountId: String
+    let watchRecord: WatchRecord?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -450,7 +495,15 @@ private struct DriveGridCellView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 84)
 
-                if let dur = item.formattedDuration {
+                if let rec = watchRecord, rec.isWatched {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundColor(.green)
+                        .padding(4)
+                        .background(Color.black.opacity(0.65))
+                        .clipShape(Circle())
+                        .padding(4)
+                } else if let dur = item.formattedDuration {
                     Text(dur)
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(.white)
@@ -460,6 +513,11 @@ private struct DriveGridCellView: View {
                         .cornerRadius(4)
                         .padding(4)
                 }
+            }
+
+            if let rec = watchRecord, !rec.isWatched, rec.progressFraction > 0.01 {
+                ProgressView(value: rec.progressFraction)
+                    .tint(.accentColor)
             }
 
             Text(item.name)

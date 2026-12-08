@@ -62,6 +62,36 @@ final class ExternalSubtitleManager {
         return localURL
     }
 
+    func diskCacheSizeBytesAsync() async -> Int64 {
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [fileManager, subsDirURL] in
+                guard let files = try? fileManager.contentsOfDirectory(
+                    at: subsDirURL,
+                    includingPropertiesForKeys: [.fileSizeKey]
+                ) else {
+                    continuation.resume(returning: 0)
+                    return
+                }
+                var total: Int64 = 0
+                for url in files {
+                    if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                       let size = vals.fileSize {
+                        total += Int64(size)
+                    }
+                }
+                continuation.resume(returning: total)
+            }
+        }
+    }
+
+    func clearCache() {
+        if let files = try? fileManager.contentsOfDirectory(at: subsDirURL, includingPropertiesForKeys: nil) {
+            for url in files {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
+
     static func normalizedBaseName(_ fileName: String) -> String {
         return (fileName as NSString).deletingPathExtension
             .trimmingCharacters(in: .whitespacesAndNewlines)

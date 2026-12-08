@@ -1,0 +1,246 @@
+import SwiftUI
+
+struct HomeView: View {
+    @StateObject private var viewModel = HomeViewModel()
+    @ObservedObject private var sessionStore = ActiveSessionStore.shared
+    @ObservedObject private var accountStore = AccountStore.shared
+
+    private var filteredRecords: [WatchRecord] {
+        guard let activeId = accountStore.activeAccount?.accountId else {
+            return sessionStore.watchRecords.filter { $0.accountId != "local" }
+        }
+        return sessionStore.watchRecords.filter { $0.accountId == activeId }
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if let activeSession = sessionStore.activeSession,
+                   activeSession.sourceKind == .googleDrive {
+                    jetsamRecoverySection(activeSession)
+                }
+
+                continueWatchingSection
+            }
+            .listStyle(InsetGroupedListStyle())
+            .navigationTitle("Beranda")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    accountPickerMenu
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            viewModel.handleAppearIfNeeded()
+        }
+        .alert(
+            "DriveStream",
+            isPresented: Binding(
+                get: { viewModel.errorMessage != nil },
+                set: { if !$0 { viewModel.errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                viewModel.errorMessage = nil
+            }
+        } message: {
+            Text(viewModel.errorMessage ?? "")
+        }
+    }
+
+    // MARK: - Cold-Start / Jetsam Recovery Banner (PRD §6)
+
+    private func jetsamRecoverySection(_ session: ActivePlayerSession) -> some View {
+        Section(header: Text("Lanjutkan Sesi Terakhir")) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 32))
+                        .foregroundColor(.accentColor)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Lanjutkan \(AppPreferences.decodeDisplayName(session.fileName))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
+                        Text("Posisi terakhir • \(AppPreferences.formatClock(session.position))")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button(action: {
+                        viewModel.resumeJetsamSession(session)
+                    }) {
+                        Text("Lanjutkan")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button(role: .destructive, action: {
+                        viewModel.dismissJetsamBanner()
+                    }) {
+                        Text("Abaikan")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Continue Watching Section (PRD §9 & §12)
+
+    private var continueWatchingSection: some View {
+        Section(
+            header: Text("Lanjutkan Menonton"),
+            footer: Text(accountStore.activeAccount.map { "Riwayat untuk \($0.email). Geser kiri pada item untuk menghapus." } ?? "Tautkan akun Google Drive di tab Pengaturan untuk mulai menonton.")
+        ) {
+            if accountStore.accounts.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "play.tv")
+                        .font(.system(size: 36))
+                        .foregroundColor(.secondary)
+                    Text("Belum Ada Akun Google Drive")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Buka tab Pengaturan untuk menambahkan akun Google Drive.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else if filteredRecords.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 34))
+                        .foregroundColor(.secondary)
+                    Text("Belum ada riwayat tontonan")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Putar video dari tab Jelajah agar muncul di sini.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ForEach(filteredRecords) { record in
+                    Button(action: {
+                        viewModel.openWatchRecord(record)
+                    }) {
+                        ContinueWatchingRowView(record: record)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            viewModel.deleteRecord(record)
+                        } label: {
+                            Label("Hapus", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var accountPickerMenu: some View {
+        Menu {
+            if accountStore.accounts.isEmpty {
+                Text("Belum ada akun tertaut")
+            } else {
+                ForEach(accountStore.accounts) { account in
+                    Button(action: {
+                        AccountStore.shared.setActiveAccount(accountId: account.accountId)
+                    }) {
+                        HStack {
+                            Text(account.email)
+                            if accountStore.activeAccount?.accountId == account.accountId {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "person.crop.circle")
+                if let active = accountStore.activeAccount {
+                    Text(active.initials)
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .frame(minWidth: 36, minHeight: 34)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
+private struct ContinueWatchingRowView: View {
+    let record: WatchRecord
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.purple.opacity(0.16))
+
+                if let thumb = ContinueThumbCache.shared.loadThumbnail(for: record.fileId) {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 80, height: 52)
+                        .clipped()
+                } else {
+                    Image(systemName: "film.fill")
+                        .font(.system(size: 22))
+                        .foregroundColor(.purple)
+                }
+            }
+            .frame(width: 80, height: 52)
+            .cornerRadius(8)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(AppPreferences.decodeDisplayName(record.fileName))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+
+                ProgressView(value: record.isWatched ? 1.0 : record.progressFraction)
+                    .tint(record.isWatched ? .green : .accentColor)
+
+                HStack(spacing: 8) {
+                    if record.isWatched {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                            Text("Selesai")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundColor(.green)
+                    } else {
+                        Text(AppPreferences.formatClock(record.position))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+
+                        let rem = AppPreferences.formatRemainingTime(position: record.position, duration: record.duration)
+                        if !rem.isEmpty {
+                            Text("• \(rem)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}

@@ -3,22 +3,22 @@ import SwiftUI
 struct RootTabView: View {
     var body: some View {
         TabView {
+            HomeView()
+                .tabItem {
+                    Image(systemName: "house.fill")
+                    Text("Beranda")
+                }
+
             DriveBrowserView()
                 .tabItem {
                     Image(systemName: "folder.fill")
                     Text("Jelajah")
                 }
 
-            AccountsView()
+            SettingsView()
                 .tabItem {
-                    Image(systemName: "person.crop.circle.badge.checkmark")
-                    Text("Akun")
-                }
-
-            DiagnosticsDashboardView()
-                .tabItem {
-                    Image(systemName: "waveform.path.ecg")
-                    Text("Diagnostik")
+                    Image(systemName: "gearshape.fill")
+                    Text("Pengaturan")
                 }
         }
     }

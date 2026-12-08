@@ -1,3 +1,5 @@
+import AVFoundation
+import MediaPlayer
 import UIKit
 
 /// Modern YouTube-style full-screen UIKit video player (PRD §5, §6, §7, §8, §9 & M3/M4).
@@ -22,6 +24,17 @@ final class VideoPlayerViewController: UIViewController {
     private let rightRippleView = SeekRippleOverlayView()
     private let speed2xPill = UILabel()
     private let toastLabel = UILabel()
+    private let verticalAdjustHUD = VerticalAdjustHUDView()
+
+    // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
+    private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
+    private var mpvFallbackVolume: Float = 1.0
+
+    // Optional Diagnostics HUD (toggled in Settings -> default OFF)
+    private let diagHUDContainer = UIView()
+    private let diagHUDLabel = UILabel()
+    private var diagHUDTimer: Timer?
+    private var latestTelemetry = PlayerTelemetry()
 
     private let hudContainer = PassthroughContainerView()
     private let topBar = UIView()
@@ -70,6 +83,21 @@ final class VideoPlayerViewController: UIViewController {
 
     private var isScreenLocked = false
     private var orientationModeBeforeLock: OrientationMode = .free
+    private var initialRestoreLocked: Bool = false
+    private var initialRestoreOrientationKey: String?
+
+    // Vertical Brightness/Volume gesture state
+    private enum VerticalAdjustKind {
+        case brightness
+        case volume
+    }
+    private var activeVerticalAdjust: VerticalAdjustKind?
+    private var verticalAdjustStartValue: Float = 0.5
+    private var verticalAdjustPanGesture: UIPanGestureRecognizer!
+    private var zoomPanGesture: UIPanGestureRecognizer!
+
+    // Per-folder track preferences state
+    private var hasAppliedFolderTrackPrefs = false
 
     // Gesture state (30% left / 40% center / 30% right, <= 0.24s & <= 48pt double-tap, 0.60s accumulation)
     private var singleTapWorkItem: DispatchWorkItem?
@@ -107,13 +135,17 @@ final class VideoPlayerViewController: UIViewController {
         accountId: String,
         renderer: RendererOption = .gpuNext,
         startAt: Double = 0,
-        playlistLoader: FolderPlaylistLoader? = nil
+        playlistLoader: FolderPlaylistLoader? = nil,
+        restoreOrientationMode: String? = nil,
+        restoreScreenLocked: Bool = false
     ) {
         self.currentVideo = video
         self.accountId = accountId
         self.renderer = renderer
         self.initialStartAt = max(0, startAt)
         self.playlistLoader = playlistLoader
+        self.initialRestoreOrientationKey = restoreOrientationMode
+        self.initialRestoreLocked = restoreScreenLocked
         super.init(nibName: nil, bundle: nil)
 
         modalPresentationStyle = .fullScreen
@@ -157,9 +189,15 @@ final class VideoPlayerViewController: UIViewController {
         setupVideoContainer()
         setupGestureSurface()
         setupFeedbackOverlays()
+        setupDiagnosticsHUDIfEnabled()
         setupHUDOverlay()
         setupScreenLockOverlay()
         setupLifecycleObservers()
+
+        // Keep MPVolumeView mounted offscreen so system volume slider is ready
+        hiddenVolumeView.alpha = 0.01
+        hiddenVolumeView.isUserInteractionEnabled = false
+        view.addSubview(hiddenVolumeView)
 
         let initialMetal = MetalLayerView(frame: view.bounds)
         attachMetalView(initialMetal)
@@ -184,6 +222,20 @@ final class VideoPlayerViewController: UIViewController {
         playlistLoader?.loadRemainingPagesIfNeeded()
 
         loadVideo(currentVideo, startAt: initialStartAt)
+
+        // Apply restored orientation/lock state when launched from cold-start jetsam recovery
+        if let restoredOrientation = initialRestoreOrientationKey {
+            if restoredOrientation == "landscape" {
+                OrientationLockManager.shared.applyMode(.landscape, viewController: self)
+            } else if restoredOrientation.hasPrefix("pinned:"),
+                      let raw = Int(restoredOrientation.dropFirst("pinned:".count)),
+                      let side = UIInterfaceOrientation(rawValue: raw) {
+                OrientationLockManager.shared.applyMode(.pinned(side), viewController: self)
+            }
+        }
+        if initialRestoreLocked {
+            engageScreenLock()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -277,10 +329,10 @@ final class VideoPlayerViewController: UIViewController {
         tap.delegate = self
         gestureSurface.addGestureRecognizer(tap)
 
-        // 2. Right-side 40% long-press >= 0.35s for 2x speed hold (no haptic)
+        // 2. Right-side 40% long-press >= 0.35s for 2x speed hold (tight allowableMovement so vertical volume swipe never conflicts)
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleRightLongPress(_:)))
         longPress.minimumPressDuration = 0.35
-        longPress.allowableMovement = 24
+        longPress.allowableMovement = 12
         longPress.delegate = self
         gestureSurface.addGestureRecognizer(longPress)
 
@@ -294,7 +346,16 @@ final class VideoPlayerViewController: UIViewController {
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 2
         pan.delegate = self
+        zoomPanGesture = pan
         gestureSurface.addGestureRecognizer(pan)
+
+        // 5. Vertical swipe on left 35% (Brightness) & right 35% (Volume) when unzoomed (<= 1.01x)
+        let verticalPan = UIPanGestureRecognizer(target: self, action: #selector(handleVerticalAdjustPan(_:)))
+        verticalPan.minimumNumberOfTouches = 1
+        verticalPan.maximumNumberOfTouches = 1
+        verticalPan.delegate = self
+        verticalAdjustPanGesture = verticalPan
+        gestureSurface.addGestureRecognizer(verticalPan)
     }
 
     private func setupFeedbackOverlays() {
@@ -337,6 +398,9 @@ final class VideoPlayerViewController: UIViewController {
         toastLabel.isUserInteractionEnabled = false
         view.addSubview(toastLabel)
 
+        verticalAdjustHUD.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(verticalAdjustHUD)
+
         NSLayoutConstraint.activate([
             speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
             speed2xPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -344,8 +408,59 @@ final class VideoPlayerViewController: UIViewController {
 
             toastLabel.topAnchor.constraint(equalTo: speed2xPill.bottomAnchor, constant: 10),
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)
+            toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+            verticalAdjustHUD.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            verticalAdjustHUD.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 54)
         ])
+    }
+
+    private func setupDiagnosticsHUDIfEnabled() {
+        guard AppPreferences.shared.showPlayerDiagnosticsHUD else { return }
+
+        diagHUDContainer.translatesAutoresizingMaskIntoConstraints = false
+        diagHUDContainer.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        diagHUDContainer.layer.cornerRadius = 8
+        diagHUDContainer.isUserInteractionEnabled = false
+        view.addSubview(diagHUDContainer)
+
+        diagHUDLabel.translatesAutoresizingMaskIntoConstraints = false
+        diagHUDLabel.textColor = UIColor(red: 0.85, green: 1.0, blue: 0.85, alpha: 1.0)
+        diagHUDLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        diagHUDLabel.numberOfLines = 0
+        diagHUDContainer.addSubview(diagHUDLabel)
+
+        NSLayoutConstraint.activate([
+            diagHUDContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 56),
+            diagHUDContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            diagHUDContainer.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72),
+
+            diagHUDLabel.topAnchor.constraint(equalTo: diagHUDContainer.topAnchor, constant: 6),
+            diagHUDLabel.bottomAnchor.constraint(equalTo: diagHUDContainer.bottomAnchor, constant: -6),
+            diagHUDLabel.leadingAnchor.constraint(equalTo: diagHUDContainer.leadingAnchor, constant: 8),
+            diagHUDLabel.trailingAnchor.constraint(equalTo: diagHUDContainer.trailingAnchor, constant: -8)
+        ])
+
+        refreshDiagnosticsHUDText()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshDiagnosticsHUDText()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        diagHUDTimer = timer
+    }
+
+    private func refreshDiagnosticsHUDText() {
+        guard AppPreferences.shared.showPlayerDiagnosticsHUD else { return }
+        let fp = SystemMetricsMonitor.formatMB(SystemMetricsMonitor.currentPhysFootprintBytes())
+        let avail = SystemMetricsMonitor.formatMB(SystemMetricsMonitor.currentAvailableMemoryBytes())
+        let thermal = SystemMetricsMonitor.thermalStateLabel(for: ProcessInfo.processInfo.thermalState)
+        let tel = latestTelemetry
+        let lines = [
+            "RAM: \(fp) | Avail: \(avail) | \(thermal)",
+            "VO: \(tel.vo) | HWDec: \(tel.hwdecCurrent) | \(tel.state.rawValue)",
+            String(format: "Drops: %lld/%lld | Cache: %.1fs | HTTP: %d", tel.frameDropCount, tel.decoderFrameDropCount, tel.demuxerCacheDuration, tel.activeHTTPRequests)
+        ]
+        diagHUDLabel.text = lines.joined(separator: "\n")
     }
 
     private func setupHUDOverlay() {
@@ -664,7 +779,7 @@ final class VideoPlayerViewController: UIViewController {
 
     private func loadVideo(_ video: DriveItem, startAt: Double) {
         currentVideo = video
-        titleLabel.text = SpikePlayerViewController.decodeDisplayName(video.name)
+        titleLabel.text = AppPreferences.decodeDisplayName(video.name)
         isEngineLoading = true
         loadingIndicator.startAnimating()
         updateStatusBanner(nil, showRetry: false)
@@ -674,14 +789,17 @@ final class VideoPlayerViewController: UIViewController {
         updateTimeLabel(position: startAt, duration: 0)
         resetZoom(showToast: false)
 
+        hasAppliedFolderTrackPrefs = false
         autoLoadedExternalSubIds.removeAll()
         externalSubTask?.cancel()
         updateEpisodeNavButtons()
 
+        ContinueThumbCache.shared.cacheThumbnailIfNeeded(for: video, accountId: accountId)
+
         let ref = MediaRef(
             source: .drive(accountId: accountId, fileId: video.effectiveId),
             fileName: video.name,
-            parentFolderId: playlistLoader?.folderId
+            parentFolderId: playlistLoader?.folderId ?? video.parents.first
         )
         engine.load(ref, startAt: startAt, paused: false)
         engine.setMuted(isMuted)
@@ -829,11 +947,13 @@ final class VideoPlayerViewController: UIViewController {
             }
 
         case .telemetryUpdated(let tel):
+            latestTelemetry = tel
             if tel.isBuffering || isEngineLoading {
                 loadingIndicator.startAnimating()
             } else {
                 loadingIndicator.stopAnimating()
             }
+            refreshDiagnosticsHUDText()
 
         case .statusMessage(let msg):
             updateStatusBanner(msg, showRetry: false)
@@ -842,8 +962,40 @@ final class VideoPlayerViewController: UIViewController {
             loadingIndicator.stopAnimating()
             updateStatusBanner(msg, showRetry: true)
 
-        case .tracksChanged, .ended:
+        case .tracksChanged(let tracks):
+            applyFolderTrackPreferencesIfNeeded(tracks: tracks)
+
+        case .ended:
             break
+        }
+    }
+
+    private func applyFolderTrackPreferencesIfNeeded(tracks: [MediaTrack]) {
+        guard !hasAppliedFolderTrackPrefs, !tracks.isEmpty else { return }
+        let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
+        guard let prefs = FolderTrackPreferencesStore.shared.preferences(for: folderId) else {
+            return
+        }
+        hasAppliedFolderTrackPrefs = true
+
+        if let audioPref = prefs.audio {
+            let audioTracks = tracks.filter { $0.kind == .audio }
+            if audioPref.isDisabled {
+                engine?.select(nil, kind: .audio)
+            } else if let match = FolderTrackPreferencesStore.bestMatch(for: audioPref, in: audioTracks),
+                      !match.isSelected {
+                engine?.select(match, kind: .audio)
+            }
+        }
+
+        if let subPref = prefs.subtitle {
+            let subTracks = tracks.filter { $0.kind == .subtitle }
+            if subPref.isDisabled {
+                engine?.select(nil, kind: .subtitle)
+            } else if let match = FolderTrackPreferencesStore.bestMatch(for: subPref, in: subTracks),
+                      !match.isSelected {
+                engine?.select(match, kind: .subtitle)
+            }
         }
     }
 
@@ -1028,6 +1180,75 @@ final class VideoPlayerViewController: UIViewController {
         }
     }
 
+    @objc private func handleVerticalAdjustPan(_ gesture: UIPanGestureRecognizer) {
+        guard !isScreenLocked, zoomScale <= 1.01, AppPreferences.shared.enableBrightnessVolumeGestures else {
+            return
+        }
+
+        switch gesture.state {
+        case .began:
+            let startX = gesture.location(in: gestureSurface).x
+            let width = max(1.0, gestureSurface.bounds.width)
+            if startX < width * 0.35 {
+                activeVerticalAdjust = .brightness
+                verticalAdjustStartValue = Float(UIScreen.main.brightness)
+            } else if startX > width * 0.65 {
+                activeVerticalAdjust = .volume
+                verticalAdjustStartValue = currentSystemVolume()
+            } else {
+                activeVerticalAdjust = nil
+            }
+
+        case .changed:
+            guard let kind = activeVerticalAdjust else { return }
+            let dy = gesture.translation(in: gestureSurface).y
+            let sensitivityHeight = max(220.0, gestureSurface.bounds.height * 0.65)
+            let delta = Float(-dy / sensitivityHeight)
+            let newVal = max(0.0, min(1.0, verticalAdjustStartValue + delta))
+
+            switch kind {
+            case .brightness:
+                UIScreen.main.brightness = CGFloat(newVal)
+                verticalAdjustHUD.show(kind: .brightness, value: newVal)
+            case .volume:
+                applySystemVolume(newVal)
+                verticalAdjustHUD.show(kind: .volume, value: newVal)
+            }
+
+        case .ended, .cancelled, .failed:
+            if activeVerticalAdjust != nil {
+                activeVerticalAdjust = nil
+                verticalAdjustHUD.scheduleFadeOut(after: 0.6)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func systemVolumeSlider() -> UISlider? {
+        return hiddenVolumeView.subviews.compactMap { $0 as? UISlider }.first
+    }
+
+    private func currentSystemVolume() -> Float {
+        if let slider = systemVolumeSlider() {
+            return slider.value
+        }
+        let avVol = AVAudioSession.sharedInstance().outputVolume
+        return avVol >= 0 ? avVol : mpvFallbackVolume
+    }
+
+    private func applySystemVolume(_ value: Float) {
+        let clamped = max(0.0, min(1.0, value))
+        if let slider = systemVolumeSlider() {
+            slider.value = clamped
+            slider.sendActions(for: .touchUpInside)
+        } else {
+            mpvFallbackVolume = clamped
+            engine?.setVolume(Double(clamped * 100.0))
+        }
+    }
+
     private func clampPan() {
         let maxOffset = max(0.0, 0.5 * (zoomScale - 1.0) / zoomScale)
         panX = max(-maxOffset, min(maxOffset, panX))
@@ -1124,7 +1345,7 @@ final class VideoPlayerViewController: UIViewController {
     private func updateTimeLabel(position: Double, duration: Double) {
         let safeDur = max(0, duration)
         let safePos = max(0, safeDur > 0 ? min(position, safeDur) : position)
-        timeLabel.text = "\(SpikePlayerViewController.formatClock(safePos)) / \(SpikePlayerViewController.formatClock(safeDur))"
+        timeLabel.text = "\(AppPreferences.formatClock(safePos)) / \(AppPreferences.formatClock(safeDur))"
     }
 
     private func clampPosition(_ value: Double) -> Double {
@@ -1135,6 +1356,8 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func cancelTimersAndTasks() {
+        diagHUDTimer?.invalidate()
+        diagHUDTimer = nil
         hudAutoHideWorkItem?.cancel()
         toastHideWorkItem?.cancel()
         singleTapWorkItem?.cancel()
@@ -1236,9 +1459,11 @@ final class VideoPlayerViewController: UIViewController {
         let audioTracks = (engine?.tracks() ?? []).filter { $0.kind == .audio }
         let sheet = UIAlertController(title: "Track Audio", message: nil, preferredStyle: .actionSheet)
 
+        let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
         let noneSelected = !audioTracks.contains(where: { $0.isSelected })
         sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
             self?.engine?.select(nil, kind: .audio)
+            FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .audio, track: nil)
             self?.scheduleHUDAutoHide()
         })
 
@@ -1246,6 +1471,7 @@ final class VideoPlayerViewController: UIViewController {
             let prefix = track.isSelected ? "✓ " : ""
             sheet.addAction(UIAlertAction(title: prefix + track.displayTitle, style: .default) { [weak self] _ in
                 self?.engine?.select(track, kind: .audio)
+                FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .audio, track: track)
                 self?.scheduleHUDAutoHide()
             })
         }
@@ -1261,9 +1487,11 @@ final class VideoPlayerViewController: UIViewController {
         let folderSubs = playlistLoader?.subtitleItems ?? []
         let sheet = UIAlertController(title: "Subtitle", message: nil, preferredStyle: .actionSheet)
 
+        let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
         let noneSelected = !subTracks.contains(where: { $0.isSelected })
         sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
             self?.engine?.select(nil, kind: .subtitle)
+            FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .subtitle, track: nil)
             self?.scheduleHUDAutoHide()
         })
 
@@ -1272,6 +1500,7 @@ final class VideoPlayerViewController: UIViewController {
             let tag = track.isExternal ? " [Eksternal]" : ""
             sheet.addAction(UIAlertAction(title: prefix + track.displayTitle + tag, style: .default) { [weak self] _ in
                 self?.engine?.select(track, kind: .subtitle)
+                FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .subtitle, track: track)
                 self?.scheduleHUDAutoHide()
             })
         }
@@ -1343,8 +1572,20 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
         if isScreenLocked {
             return false
         }
-        if gestureRecognizer is UIPanGestureRecognizer {
+        if gestureRecognizer === zoomPanGesture {
             return zoomScale > 1.01
+        }
+        if gestureRecognizer === verticalAdjustPanGesture {
+            guard zoomScale <= 1.01, AppPreferences.shared.enableBrightnessVolumeGestures else {
+                return false
+            }
+            let x = verticalAdjustPanGesture.location(in: gestureSurface).x
+            let w = max(1.0, gestureSurface.bounds.width)
+            guard x < w * 0.35 || x > w * 0.65 else {
+                return false
+            }
+            let velocity = verticalAdjustPanGesture.velocity(in: gestureSurface)
+            return abs(velocity.y) > abs(velocity.x) * 1.5
         }
         return true
     }
@@ -1353,8 +1594,8 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        if (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) ||
-           (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer) {
+        if (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer === zoomPanGesture) ||
+           (gestureRecognizer === zoomPanGesture && otherGestureRecognizer is UIPinchGestureRecognizer) {
             return true
         }
         return false

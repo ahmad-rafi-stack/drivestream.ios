@@ -13,7 +13,6 @@ actor TokenManager {
     private static let proactiveRefreshThreshold: TimeInterval = 180.0
 
     private var inFlightRefreshes: [String: Task<OAuthToken, Error>] = [:]
-    private var refreshHTTPCountByAccount: [String: Int] = [:]
 
     private init() {}
 
@@ -77,85 +76,6 @@ actor TokenManager {
         AccountStore.shared.deleteAccountLocally(accountId: accountId)
     }
 
-    /// M1 exit criteria test: forces active account's token expired and fires `concurrency` (default 10)
-    /// parallel `validAccessToken` calls, verifying exactly 1 HTTP refresh request is sent.
-    func runParallelRefreshTest(accountId: String, concurrency: Int = 10) async -> ParallelRefreshTestReport {
-        let startTime = Date()
-        let email = AccountStore.shared.account(for: accountId)?.email ?? accountId
-
-        guard AccountStore.shared.forceExpireTokenForTest(accountId: accountId) else {
-            return ParallelRefreshTestReport(
-                accountId: accountId,
-                accountEmail: email,
-                requestCount: concurrency,
-                succeededCount: 0,
-                failedCount: concurrency,
-                actualRefreshHTTPCount: 0,
-                uniqueAccessTokenCount: 0,
-                durationMs: 0,
-                errorSummary: "Token untuk akun ini tidak ditemukan di Keychain.",
-                testedAt: Date()
-            )
-        }
-
-        let beforeCount = refreshHTTPCountByAccount[accountId] ?? 0
-        DiagnosticLogger.shared.log(
-            .info,
-            category: "TokenManager",
-            "Starting M1 single-flight test: \(concurrency) parallel requests with forced-expired token (account=\(accountId))"
-        )
-
-        var tokens: [String] = []
-        var errors: [String] = []
-
-        await withTaskGroup(of: Result<String, Error>.self) { group in
-            for _ in 0..<concurrency {
-                group.addTask {
-                    do {
-                        let tok = try await TokenManager.shared.validAccessToken(for: accountId)
-                        return .success(tok)
-                    } catch {
-                        return .failure(error)
-                    }
-                }
-            }
-
-            for await result in group {
-                switch result {
-                case .success(let tok):
-                    tokens.append(tok)
-                case .failure(let err):
-                    errors.append(err.localizedDescription)
-                }
-            }
-        }
-
-        let afterCount = refreshHTTPCountByAccount[accountId] ?? 0
-        let actualHTTP = afterCount - beforeCount
-        let uniqueCount = Set(tokens).count
-        let durationMs = Int(Date().timeIntervalSince(startTime) * 1000)
-
-        let report = ParallelRefreshTestReport(
-            accountId: accountId,
-            accountEmail: email,
-            requestCount: concurrency,
-            succeededCount: tokens.count,
-            failedCount: errors.count,
-            actualRefreshHTTPCount: actualHTTP,
-            uniqueAccessTokenCount: uniqueCount,
-            durationMs: durationMs,
-            errorSummary: errors.first,
-            testedAt: Date()
-        )
-
-        DiagnosticLogger.shared.log(
-            report.passedSingleFlight ? .info : .warning,
-            category: "TokenManager",
-            "M1 single-flight test result: ok=\(report.succeededCount)/\(concurrency) httpRefresh=\(actualHTTP) uniqueTokens=\(uniqueCount) duration=\(durationMs)ms err=\(report.errorSummary ?? "none")"
-        )
-        return report
-    }
-
     // MARK: - Single-Flight Refresh Core
 
     private func performSingleFlightRefresh(accountId: String, currentToken: OAuthToken) async throws -> OAuthToken {
@@ -169,13 +89,10 @@ actor TokenManager {
         }
 
         let clientID = try OAuthPKCEClient.shared.resolvedClientID()
-        refreshHTTPCountByAccount[accountId, default: 0] += 1
-        let callIndex = refreshHTTPCountByAccount[accountId] ?? 1
-
         DiagnosticLogger.shared.log(
             .info,
             category: "TokenManager",
-            "Dispatching single-flight HTTP token refresh #\(callIndex) for account=\(accountId)"
+            "Dispatching single-flight HTTP token refresh for account=\(accountId)"
         )
 
         let task = Task<OAuthToken, Error> {
@@ -309,36 +226,17 @@ actor TokenManager {
 }
 
 /// Bridges Swift `actor TokenManager` to `DriveTokenProvider` so `DriveByteSource` can stream
-/// directly with OAuth multi-account tokens (plus optional 401 simulation for testing).
+/// directly with OAuth multi-account tokens.
 final class AccountDriveTokenProvider: DriveTokenProvider {
     let accountId: String
     private let lock = NSLock()
-    private var simulateCorruptToken: Bool = false
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
 
     init(accountId: String) {
         self.accountId = accountId
     }
 
-    var isSimulatingCorruptToken: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return simulateCorruptToken
-    }
-
-    func setSimulateCorruptToken(_ corrupt: Bool) {
-        lock.lock()
-        simulateCorruptToken = corrupt
-        lock.unlock()
-    }
-
     func currentAccessToken() -> String? {
-        lock.lock()
-        let corrupt = simulateCorruptToken
-        lock.unlock()
-        if corrupt {
-            return "invalid_oauth_token_for_401_test"
-        }
         return AccountStore.shared.loadToken(for: accountId)?.accessToken
     }
 
@@ -358,7 +256,6 @@ final class AccountDriveTokenProvider: DriveTokenProvider {
                     accountId: accId,
                     failedToken: failedToken
                 )
-                self?.setSimulateCorruptToken(false)
                 completion(.success(freshToken))
             } catch let err as OAuthError {
                 if case .invalidGrant = err {

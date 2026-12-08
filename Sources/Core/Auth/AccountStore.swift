@@ -178,20 +178,6 @@ final class AccountStore: ObservableObject {
         return decoded
     }
 
-    /// Used by M1 verification test to simulate an expired token while preserving its real refresh_token.
-    @discardableResult
-    func forceExpireTokenForTest(accountId: String) -> Bool {
-        guard let existing = loadToken(for: accountId) else { return false }
-        let expired = OAuthToken(
-            accessToken: existing.accessToken,
-            refreshToken: existing.refreshToken,
-            expiresAt: Date().addingTimeInterval(-60),
-            grantedScopes: existing.grantedScopes
-        )
-        saveToken(expired, for: accountId)
-        return true
-    }
-
     static func tokenKeychainAccount(for accountId: String) -> String {
         return "oauth.token.\(accountId)"
     }

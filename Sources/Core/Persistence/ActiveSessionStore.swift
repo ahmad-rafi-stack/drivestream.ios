@@ -6,7 +6,7 @@ enum PersistedSourceKind: String, Codable {
     case googleDrive
 }
 
-struct WatchRecord: Codable, Equatable {
+struct WatchRecord: Codable, Equatable, Identifiable {
     let accountId: String
     let fileId: String
     let parentFolderId: String?
@@ -15,6 +15,13 @@ struct WatchRecord: Codable, Equatable {
     let duration: Double
     let isWatched: Bool
     let lastPlayedAt: Date
+
+    var id: String { "\(accountId)::\(fileId)" }
+
+    var progressFraction: Double {
+        guard duration.isFinite, duration > 0 else { return 0 }
+        return max(0, min(1, position / duration))
+    }
 }
 
 struct ActivePlayerSession: Codable, Equatable {
@@ -38,6 +45,7 @@ final class ActiveSessionStore: ObservableObject {
     static let shared = ActiveSessionStore()
 
     @Published private(set) var activeSession: ActivePlayerSession?
+    @Published private(set) var watchRecords: [WatchRecord] = []
 
     private let queue = DispatchQueue(label: "com.rafi.drivestream.persistence", qos: .utility)
     private let cacheLock = NSLock()
@@ -65,6 +73,7 @@ final class ActiveSessionStore: ObservableObject {
         let loaded = loadActiveSessionFromDisk()
         activeSession = loaded
         watchRecordsCache = loadWatchRecordsFromDisk()
+        watchRecords = sortedWatchRecordsLocked()
     }
 
     func reloadActiveSession() {
@@ -126,7 +135,10 @@ final class ActiveSessionStore: ObservableObject {
         cacheLock.lock()
         watchRecordsCache[key] = record
         let snapshotMap = watchRecordsCache
+        let sortedList = sortedWatchRecordsLocked()
         cacheLock.unlock()
+
+        publishWatchRecords(sortedList)
 
         let work = {
             if let data = try? self.encoder.encode(snapshotMap) {
@@ -138,6 +150,32 @@ final class ActiveSessionStore: ObservableObject {
         } else {
             queue.async(execute: work)
         }
+    }
+
+    func deleteWatchRecord(accountId: String, fileId: String) {
+        let key = "\(accountId)::\(fileId)"
+        cacheLock.lock()
+        watchRecordsCache.removeValue(forKey: key)
+        let snapshotMap = watchRecordsCache
+        let sortedList = sortedWatchRecordsLocked()
+        cacheLock.unlock()
+
+        publishWatchRecords(sortedList)
+
+        queue.async {
+            if let data = try? self.encoder.encode(snapshotMap) {
+                try? data.write(to: self.watchRecordsURL, options: .atomic)
+            }
+        }
+    }
+
+    func watchRecords(for accountId: String) -> [WatchRecord] {
+        cacheLock.lock()
+        let filtered = watchRecordsCache.values
+            .filter { $0.accountId == accountId }
+            .sorted { $0.lastPlayedAt > $1.lastPlayedAt }
+        cacheLock.unlock()
+        return filtered
     }
 
     func loadWatchRecord(accountId: String, fileId: String) -> WatchRecord? {
@@ -155,6 +193,20 @@ final class ActiveSessionStore: ObservableObject {
     private func loadWatchRecordsFromDisk() -> [String: WatchRecord] {
         guard let data = try? Data(contentsOf: watchRecordsURL) else { return [:] }
         return (try? decoder.decode([String: WatchRecord].self, from: data)) ?? [:]
+    }
+
+    private func sortedWatchRecordsLocked() -> [WatchRecord] {
+        return watchRecordsCache.values.sorted { $0.lastPlayedAt > $1.lastPlayedAt }
+    }
+
+    private func publishWatchRecords(_ list: [WatchRecord]) {
+        if Thread.isMainThread {
+            watchRecords = list
+        } else {
+            DispatchQueue.main.async {
+                self.watchRecords = list
+            }
+        }
     }
 
     private func publishActiveSession(_ session: ActivePlayerSession?) {

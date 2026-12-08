@@ -157,6 +157,7 @@ protocol PlayerEngine: AnyObject {
     func seek(to seconds: Double, exact: Bool)
     func setSpeed(_ speed: Double)
     func setMuted(_ muted: Bool)
+    func setVolume(_ percent: Double)
     func tracks() -> [MediaTrack]
     func select(_ track: MediaTrack?, kind: TrackKind)
     func addSubtitle(fileURL: URL)

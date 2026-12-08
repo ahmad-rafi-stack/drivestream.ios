@@ -1,8 +1,11 @@
 import SwiftUI
 
-struct AccountsView: View {
-    @StateObject private var viewModel = AccountsViewModel()
+struct SettingsView: View {
+    @StateObject private var viewModel = SettingsViewModel()
     @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var prefs = AppPreferences.shared
+    @ObservedObject private var hiddenFoldersStore = HiddenFoldersStore.shared
+    @ObservedObject private var sessionMarker = SessionMarker.shared
 
     var body: some View {
         NavigationView {
@@ -22,13 +25,13 @@ struct AccountsView: View {
                     }
                 }
 
-                linkedAccountsSection
-                addAccountSection
-                cacheSection
-                m1VerificationSection
+                accountsSection
+                preferencesSection
+                storageCacheSection
+                diagnosticsSection
             }
             .listStyle(InsetGroupedListStyle())
-            .navigationTitle("Akun Google Drive")
+            .navigationTitle("Pengaturan")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 viewModel.onAppear()
@@ -39,7 +42,7 @@ struct AccountsView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .alert(
-            "OAuth Google Drive",
+            "DriveStream",
             isPresented: Binding(
                 get: { viewModel.errorMessage != nil },
                 set: { if !$0 { viewModel.errorMessage = nil } }
@@ -66,7 +69,7 @@ struct AccountsView: View {
             }
         } message: {
             if let acc = viewModel.accountPendingDeletion {
-                Text("Token untuk \(acc.email) akan dicabut (best-effort) dan dihapus dari Keychain perangkat ini.")
+                Text("Token untuk \(acc.email) akan dicabut (best-effort) dan dihapus dari perangkat ini.")
             } else {
                 Text("")
             }
@@ -84,7 +87,7 @@ struct AccountsView: View {
                     Text("GDRIVE_CLIENT_ID belum dikonfigurasi")
                         .font(.subheadline.weight(.semibold))
                 }
-                Text("Tambahkan GitHub Secret GDRIVE_CLIENT_ID di pengaturan repositori lalu build ulang IPA agar login OAuth Google aktif.")
+                Text("Tambahkan GitHub Secret GDRIVE_CLIENT_ID lalu build ulang IPA agar login Google Drive aktif.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -92,10 +95,10 @@ struct AccountsView: View {
         }
     }
 
-    private var linkedAccountsSection: some View {
+    private var accountsSection: some View {
         Section(
-            header: Text("Akun Tertaut (\(accountStore.accounts.count))"),
-            footer: Text("Ketuk akun untuk berpindah akun aktif. Token disimpan di Keychain (bertahan setelah force quit & restart HP).")
+            header: Text("Akun Google Drive (\(accountStore.accounts.count))"),
+            footer: Text("Ketuk akun untuk berpindah akun aktif. Saat menambah akun, layar \"Google belum memverifikasi aplikasi ini\" adalah normal untuk aplikasi pribadi — ketuk Lanjutan → Buka DriveStream.")
         ) {
             if accountStore.accounts.isEmpty {
                 Text("Belum ada akun Google Drive yang ditautkan.")
@@ -106,6 +109,23 @@ struct AccountsView: View {
                     accountRow(account)
                 }
             }
+
+            Button(action: {
+                viewModel.signInOrAddAccount()
+            }) {
+                HStack {
+                    if viewModel.isSigningIn {
+                        ProgressView()
+                            .padding(.trailing, 4)
+                        Text("Membuka login Google...")
+                    } else {
+                        Image(systemName: "person.badge.plus")
+                        Text("Tambah Akun Google")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+            }
+            .disabled(viewModel.isSigningIn)
         }
     }
 
@@ -194,9 +214,7 @@ struct AccountsView: View {
                 AsyncImage(url: url) { phase in
                     switch phase {
                     case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
+                        image.resizable().scaledToFill()
                     default:
                         initialsAvatar(account.initials)
                     }
@@ -211,131 +229,137 @@ struct AccountsView: View {
 
     private func initialsAvatar(_ initials: String) -> some View {
         ZStack {
-            Circle()
-                .fill(Color.blue.opacity(0.85))
+            Circle().fill(Color.blue.opacity(0.85))
             Text(initials)
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white)
         }
     }
 
-    private var addAccountSection: some View {
-        Section(
-            header: Text("Tambah Akun"),
-            footer: Text("Catatan (PRD §10): Karena scope drive.readonly bersifat restricted untuk aplikasi pribadi, layar \"Google belum memverifikasi aplikasi ini\" adalah 100% normal. Ketuk Lanjutan → Buka DriveStream (tidak aman), lalu centang izin baca Google Drive.")
-        ) {
-            Button(action: {
-                viewModel.signInOrAddAccount()
-            }) {
+    private var preferencesSection: some View {
+        let activeAccId = accountStore.activeAccount?.accountId ?? ""
+        let hiddenCount = hiddenFoldersStore.hiddenFolders(for: activeAccId).count
+
+        return Section(header: Text("Pemutar & Jelajah")) {
+            Toggle("Gestur Geser Kecerahan & Volume", isOn: $prefs.enableBrightnessVolumeGestures)
+                .font(.subheadline)
+
+            Toggle("Otomatis buka ulang player setelah jetsam", isOn: $prefs.autoReopenPlayerAfterJetsam)
+                .font(.subheadline)
+
+            NavigationLink(destination: HiddenFoldersView()) {
                 HStack {
-                    if viewModel.isSigningIn {
-                        ProgressView()
-                            .padding(.trailing, 4)
-                        Text("Membuka login Google...")
-                    } else {
-                        Image(systemName: "person.badge.plus")
-                        Text("+ Tambah Akun Google")
-                            .font(.subheadline.weight(.semibold))
+                    Text("Kelola Folder Tersembunyi")
+                        .font(.subheadline)
+                    Spacer()
+                    if hiddenCount > 0 {
+                        Text("\(hiddenCount)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(viewModel.isSigningIn)
         }
     }
 
-    private var cacheSection: some View {
+    private var storageCacheSection: some View {
         Section(
-            header: Text("Penyimpanan Cache Gambar"),
-            footer: Text("Cache memori (maks. 50 MB) otomatis dibersihkan saat background/memory warning; cache disk dibatasi maks. 150 MB.")
+            header: Text("Penyimpanan & Cache"),
+            footer: Text("Mencakup cache gambar/foto (maks. 150 MB), thumbnail Beranda, dan subtitle eksternal sementara.")
         ) {
             HStack {
-                Text("Ukuran Cache Disk")
+                Text("Ukuran Cache")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 Spacer()
-                Text(formatBytes(viewModel.imageCacheBytes))
+                Text(AppPreferences.formatByteCount(viewModel.totalCacheBytes))
                     .font(.system(.subheadline, design: .monospaced))
             }
 
             Button(role: .destructive, action: {
-                viewModel.clearImageCache()
+                viewModel.clearAllCaches()
             }) {
                 HStack {
                     Image(systemName: "trash")
-                    Text("Bersihkan Cache Gambar")
+                    Text("Bersihkan Cache")
                 }
             }
         }
     }
 
-    private func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
-    }
+    private var diagnosticsSection: some View {
+        Section(header: Text("Diagnostik & Info")) {
+            Toggle("Tampilkan HUD Diagnostik di Player", isOn: $prefs.showPlayerDiagnosticsHUD)
+                .font(.subheadline)
 
-    private var m1VerificationSection: some View {
-        Section(
-            header: Text("Uji Verifikasi M1 (Single-Flight Refresh)"),
-            footer: Text("Memaksa token akun aktif kedaluwarsa, lalu mengirim 10 panggilan paralel getAccessToken secara bersamaan. Exit criteria M1 lulus jika HTTP refresh aktual = 1.")
-        ) {
+            HStack {
+                Text("Status Sesi Lalu")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(sessionMarker.previousOutcome.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(sessionMarker.previousOutcome.isAbnormal ? .orange : .green)
+                    .multilineTextAlignment(.trailing)
+            }
+
+            HStack {
+                Text("Versi Aplikasi")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(viewModel.appVersionDisplay)
+                    .font(.system(.subheadline, design: .monospaced))
+            }
+
             Button(action: {
-                viewModel.runParallelRefreshVerification()
+                viewModel.exportLogsViaShareSheet()
             }) {
                 HStack {
-                    if viewModel.isRunningParallelTest {
-                        ProgressView()
-                            .padding(.trailing, 4)
-                        Text("Menjalankan 10 request paralel...")
-                    } else {
-                        Image(systemName: "bolt.horizontal.circle")
-                        Text("Simulasi 10 Request Paralel (Token Kedaluwarsa)")
-                    }
+                    Image(systemName: "square.and.arrow.up")
+                    Text("Ekspor Log")
                 }
-            }
-            .disabled(viewModel.isRunningParallelTest || accountStore.activeAccount == nil)
-
-            if let report = viewModel.parallelTestReport {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Hasil Uji Single-Flight")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(report.passedSingleFlight ? "LULUS" : "GAGAL")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(report.passedSingleFlight ? Color.green : Color.red)
-                            .cornerRadius(4)
-                    }
-                    resultRow("Akun", report.accountEmail)
-                    resultRow("Request Berhasil", "\(report.succeededCount) / \(report.requestCount)")
-                    resultRow("HTTP Refresh Aktual", "\(report.actualRefreshHTTPCount) (target: 1)")
-                    resultRow("Token Unik Diterima", "\(report.uniqueAccessTokenCount)")
-                    resultRow("Durasi", "\(report.durationMs) ms")
-                    if let err = report.errorSummary {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
-                }
-                .padding(.vertical, 4)
             }
         }
     }
+}
 
-    private func resultRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Spacer()
-            Text(value)
-                .font(.system(.caption, design: .monospaced))
+struct HiddenFoldersView: View {
+    @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var hiddenStore = HiddenFoldersStore.shared
+
+    private var records: [HiddenFolderRecord] {
+        guard let accId = accountStore.activeAccount?.accountId else { return [] }
+        return hiddenStore.hiddenFolders(for: accId)
+    }
+
+    var body: some View {
+        List {
+            if records.isEmpty {
+                Text("Tidak ada folder yang disembunyikan untuk akun aktif.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(records) { record in
+                    HStack {
+                        Image(systemName: "folder.fill")
+                            .foregroundColor(.blue)
+                        Text(record.folderName)
+                            .font(.subheadline)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Tampilkan") {
+                            hiddenStore.unhideFolder(accountId: record.accountId, folderId: record.folderId)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
+        .listStyle(InsetGroupedListStyle())
+        .navigationTitle("Folder Tersembunyi")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
