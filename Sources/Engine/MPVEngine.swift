@@ -68,6 +68,10 @@ final class MPVEngine: PlayerEngine {
     private var resizeCropResetWorkItem: DispatchWorkItem?
     private var pendingResizeCropReset: Bool = false
 
+    // Last-watched scene thumbnail capture (debounced on pause, immediate on willResignActive / close / episode switch)
+    private var pauseThumbWorkItem: DispatchWorkItem?
+    private var lastThumbCaptureAt: Date = .distantPast
+
     init(
         renderer: RendererOption = .gpuNext,
         metalLayerView: MetalLayerView = MetalLayerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180)),
@@ -131,6 +135,10 @@ final class MPVEngine: PlayerEngine {
             self.setPropertyFlagAsync(handle, "pause", paused)
             if paused {
                 self.persistProgressIfAllowed(sync: false)
+                self.scheduleDebouncedPauseThumbnailCaptureOnCommandQueue()
+            } else {
+                self.pauseThumbWorkItem?.cancel()
+                self.pauseThumbWorkItem = nil
             }
         }
     }
@@ -352,6 +360,8 @@ final class MPVEngine: PlayerEngine {
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
             guard self.lifecycleState == .ready || self.lifecycleState == .loading else { return }
+            // Capture last scene frame BEFORE didEnterBackground sets vid=no
+            self.captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 2.0)
             // Preserve userIntentIsPlaying BEFORE pausing for resignActive
             self.persistProgressIfAllowed(sync: false)
             self.setPropertyFlagAsync(handle, "pause", true)
@@ -888,6 +898,14 @@ final class MPVEngine: PlayerEngine {
             hasAttemptedRecreateOnRecovery = false
         }
         cancelRecoveryWatchdogOnCommandQueue()
+        pauseThumbWorkItem?.cancel()
+        pauseThumbWorkItem = nil
+
+        // When switching Prev/Next episode, save outgoing episode's last frame & progress before loading the next video
+        if let outgoing = currentItem, outgoing.fileId != item.fileId {
+            captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 0.0)
+            persistProgressIfAllowed(sync: false)
+        }
 
         generation += 1
         hasFileLoadedForGeneration = false
@@ -1016,6 +1034,12 @@ final class MPVEngine: PlayerEngine {
         // Strongly capture self until destroyHandleOnCommandQueue() finishes so mpv_handle never leaks on dismiss.
         commandQueue.async {
             guard !self.isShutDown else { return }
+            self.pauseThumbWorkItem?.cancel()
+            self.pauseThumbWorkItem = nil
+
+            // Capture final watched frame asynchronously on background commandQueue before tearing down mpv
+            self.captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 0.0)
+
             if preserveActiveSession {
                 self.persistProgressIfAllowed(sync: true)
             } else if let item = self.currentItem, self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
@@ -1042,6 +1066,191 @@ final class MPVEngine: PlayerEngine {
             self.setLifecycleStateOnCommandQueue(.idle)
             DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPVEngine shutdown complete on background queue")
         }
+    }
+
+    // MARK: - Last-Watched Scene Thumbnail Capture (`screenshot-raw`, no libjpeg needed)
+
+    private func scheduleDebouncedPauseThumbnailCaptureOnCommandQueue() {
+        pauseThumbWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 2.0)
+        }
+        pauseThumbWorkItem = work
+        commandQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: TimeInterval) {
+        precondition(!Thread.isMainThread, "screenshot-raw must NEVER run on main thread")
+        guard !isShutDown,
+              let handle = mpvHandle,
+              let item = currentItem,
+              lifecycleState == .ready,
+              hasFileLoadedForGeneration,
+              hasPlaybackRestartForGeneration else {
+            return
+        }
+
+        if minIntervalSeconds > 0, Date().timeIntervalSince(lastThumbCaptureAt) < minIntervalSeconds {
+            return
+        }
+
+        if let vid = Self.getPropertyString(handle, "vid"), vid == "no" {
+            return
+        }
+
+        let startAt = Date()
+        guard let thumbImage = Self.captureRawFrameThumbnail(handle: handle, maxWidth: 320) else {
+            return
+        }
+        lastThumbCaptureAt = Date()
+        ContinueThumbCache.shared.saveThumbnail(thumbImage, for: item.fileId, quality: 0.72)
+
+        let elapsedMs = Int(Date().timeIntervalSince(startAt) * 1000)
+        DiagnosticLogger.shared.log(
+            .debug,
+            category: "MPVEngine",
+            "Captured ContinueThumb \(Int(thumbImage.size.width))x\(Int(thumbImage.size.height)) for \(item.fileName) in \(elapsedMs) ms"
+        )
+    }
+
+    private static func captureRawFrameThumbnail(handle: OpaquePointer, maxWidth: Int) -> UIImage? {
+        let cmdStr = strdup("screenshot-raw")
+        let modeStr = strdup("video")
+        defer {
+            if let p = cmdStr { free(p) }
+            if let p = modeStr { free(p) }
+        }
+        guard let c0 = cmdStr, let c1 = modeStr else { return nil }
+
+        var n0 = mpv_node()
+        n0.format = MPV_FORMAT_STRING
+        n0.u.string = c0
+
+        var n1 = mpv_node()
+        n1.format = MPV_FORMAT_STRING
+        n1.u.string = c1
+
+        var argNodes = [n0, n1]
+
+        var result = mpv_node()
+        let status: CInt = argNodes.withUnsafeMutableBufferPointer { buf in
+            var nodeList = mpv_node_list(num: CInt(buf.count), values: buf.baseAddress, keys: nil)
+            return withUnsafeMutablePointer(to: &nodeList) { listPtr in
+                var argsNode = mpv_node()
+                argsNode.format = MPV_FORMAT_NODE_ARRAY
+                argsNode.u.list = listPtr
+                return mpv_command_node(handle, &argsNode, &result)
+            }
+        }
+
+        guard status >= 0 else {
+            return nil
+        }
+        defer {
+            mpv_free_node_contents(&result)
+        }
+
+        guard result.format == MPV_FORMAT_NODE_MAP,
+              let mapPtr = result.u.list else {
+            return nil
+        }
+
+        let count = Int(mapPtr.pointee.num)
+        guard count > 0,
+              let keysPtr = mapPtr.pointee.keys,
+              let valuesPtr = mapPtr.pointee.values else {
+            return nil
+        }
+
+        var width = 0
+        var height = 0
+        var strideBytes = 0
+        var formatName = "bgr0"
+        var rawDataPtr: UnsafeMutableRawPointer?
+        var rawDataSize = 0
+
+        for idx in 0..<count {
+            guard let keyC = keysPtr[idx] else { continue }
+            let key = String(cString: keyC)
+            let val = valuesPtr[idx]
+
+            switch key {
+            case "w":
+                if val.format == MPV_FORMAT_INT64 { width = Int(val.u.int64) }
+            case "h":
+                if val.format == MPV_FORMAT_INT64 { height = Int(val.u.int64) }
+            case "stride":
+                if val.format == MPV_FORMAT_INT64 { strideBytes = Int(val.u.int64) }
+            case "format":
+                if val.format == MPV_FORMAT_STRING, let s = val.u.string {
+                    formatName = String(cString: s)
+                }
+            case "data":
+                if val.format == MPV_FORMAT_BYTE_ARRAY, let ba = val.u.ba {
+                    rawDataPtr = ba.pointee.data
+                    rawDataSize = Int(ba.pointee.size)
+                }
+            default:
+                break
+            }
+        }
+
+        guard width > 0,
+              height > 0,
+              strideBytes >= width * 4,
+              let dataPtr = rawDataPtr,
+              rawDataSize >= strideBytes * height else {
+            return nil
+        }
+
+        let bitmapInfo: CGBitmapInfo
+        if formatName == "rgba" {
+            bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)
+        } else {
+            // bgr0 / bgra on little-endian arm64
+            bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let byteData = Data(bytesNoCopy: dataPtr, count: rawDataSize, deallocator: .none)
+        guard let provider = CGDataProvider(data: byteData as CFData),
+              let fullCG = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: strideBytes,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+
+        // Downscale immediately to max 320 px width (preserving aspect ratio) before freeing full frame
+        let targetW = min(maxWidth, width)
+        let targetH = max(1, Int((Double(height) * Double(targetW) / Double(width)).rounded()))
+        let outBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: outBitmapInfo.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(fullCG, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        guard let scaledCG = ctx.makeImage() else {
+            return nil
+        }
+        return UIImage(cgImage: scaledCG)
     }
 
     private func destroyHandleOnCommandQueue() {

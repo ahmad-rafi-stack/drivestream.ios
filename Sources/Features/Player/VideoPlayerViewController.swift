@@ -24,7 +24,8 @@ final class VideoPlayerViewController: UIViewController {
     private let rightRippleView = SeekRippleOverlayView()
     private let speed2xPill = UILabel()
     private let toastLabel = UILabel()
-    private let verticalAdjustHUD = VerticalAdjustHUDView()
+    private let brightnessEdgeBar = VerticalAdjustHUDView(kind: .brightness)
+    private let volumeEdgeBar = VerticalAdjustHUDView(kind: .volume)
 
     // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
@@ -398,8 +399,10 @@ final class VideoPlayerViewController: UIViewController {
         toastLabel.isUserInteractionEnabled = false
         view.addSubview(toastLabel)
 
-        verticalAdjustHUD.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(verticalAdjustHUD)
+        brightnessEdgeBar.translatesAutoresizingMaskIntoConstraints = false
+        volumeEdgeBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(brightnessEdgeBar)
+        view.addSubview(volumeEdgeBar)
 
         NSLayoutConstraint.activate([
             speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
@@ -410,8 +413,11 @@ final class VideoPlayerViewController: UIViewController {
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
 
-            verticalAdjustHUD.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            verticalAdjustHUD.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 54)
+            brightnessEdgeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 22),
+            brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            volumeEdgeBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -22),
+            volumeEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         ])
     }
 
@@ -794,7 +800,7 @@ final class VideoPlayerViewController: UIViewController {
         externalSubTask?.cancel()
         updateEpisodeNavButtons()
 
-        ContinueThumbCache.shared.cacheThumbnailIfNeeded(for: video, accountId: accountId)
+        ContinueThumbCache.shared.cacheFallbackThumbnailIfMissing(for: video, accountId: accountId)
 
         let ref = MediaRef(
             source: .drive(accountId: accountId, fileId: video.effectiveId),
@@ -1209,16 +1215,21 @@ final class VideoPlayerViewController: UIViewController {
             switch kind {
             case .brightness:
                 UIScreen.main.brightness = CGFloat(newVal)
-                verticalAdjustHUD.show(kind: .brightness, value: newVal)
+                brightnessEdgeBar.show(value: newVal)
             case .volume:
                 applySystemVolume(newVal)
-                verticalAdjustHUD.show(kind: .volume, value: newVal)
+                volumeEdgeBar.show(value: newVal)
             }
 
         case .ended, .cancelled, .failed:
-            if activeVerticalAdjust != nil {
+            if let kind = activeVerticalAdjust {
                 activeVerticalAdjust = nil
-                verticalAdjustHUD.scheduleFadeOut(after: 0.6)
+                switch kind {
+                case .brightness:
+                    brightnessEdgeBar.scheduleFadeOut(after: 0.6)
+                case .volume:
+                    volumeEdgeBar.scheduleFadeOut(after: 0.6)
+                }
             }
 
         default:

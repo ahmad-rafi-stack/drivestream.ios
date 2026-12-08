@@ -4,6 +4,7 @@ struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @ObservedObject private var sessionStore = ActiveSessionStore.shared
     @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var thumbCache = ContinueThumbCache.shared
 
     private var filteredRecords: [WatchRecord] {
         guard let activeId = accountStore.activeAccount?.accountId else {
@@ -136,7 +137,7 @@ struct HomeView: View {
                     Button(action: {
                         viewModel.openWatchRecord(record)
                     }) {
-                        ContinueWatchingRowView(record: record)
+                        ContinueWatchingRowView(record: record, thumbRevision: thumbCache.revision)
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
@@ -184,8 +185,10 @@ struct HomeView: View {
 
 private struct ContinueWatchingRowView: View {
     let record: WatchRecord
+    let thumbRevision: Int
 
     var body: some View {
+        let _ = thumbRevision
         HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)

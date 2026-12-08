@@ -1,25 +1,31 @@
 import UIKit
 
-/// Minimalist capsule HUD for left-side Brightness and right-side Volume vertical swipe gestures.
+/// Slim VLC-style vertical edge indicator for Brightness (left edge) and Volume (right edge).
+/// Displays icon on top + slim 4 pt vertical track (~148 pt tall) filled white bottom-to-top.
 final class VerticalAdjustHUDView: UIView {
     enum Kind {
         case brightness
         case volume
     }
 
+    private let kind: Kind
     private let iconView = UIImageView()
-    private let progressBackground = UIView()
-    private let progressFill = UIView()
-    private let percentLabel = UILabel()
-    private var progressFillWidthConstraint: NSLayoutConstraint?
+    private let trackView = UIView()
+    private let fillView = UIView()
+    private var fillHeightConstraint: NSLayoutConstraint?
     private var hideWorkItem: DispatchWorkItem?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    private let trackHeight: CGFloat = 148.0
+    private let trackWidth: CGFloat = 4.0
+
+    init(kind: Kind) {
+        self.kind = kind
+        super.init(frame: .zero)
         commonInit()
     }
 
     required init?(coder: NSCoder) {
+        self.kind = .brightness
         super.init(coder: coder)
         commonInit()
     }
@@ -30,62 +36,84 @@ final class VerticalAdjustHUDView: UIView {
 
     private func commonInit() {
         isUserInteractionEnabled = false
-        backgroundColor = UIColor.black.withAlphaComponent(0.75)
-        layer.cornerRadius = 18
+        backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        layer.cornerRadius = 15
         alpha = 0
 
+        iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.tintColor = .white
         iconView.contentMode = .scaleAspectFit
-        iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        progressBackground.backgroundColor = UIColor.white.withAlphaComponent(0.28)
-        progressBackground.layer.cornerRadius = 2.5
-        progressBackground.clipsToBounds = true
-        progressBackground.translatesAutoresizingMaskIntoConstraints = false
+        trackView.translatesAutoresizingMaskIntoConstraints = false
+        trackView.backgroundColor = UIColor.white.withAlphaComponent(0.28)
+        trackView.layer.cornerRadius = trackWidth * 0.5
+        trackView.clipsToBounds = true
 
-        progressFill.backgroundColor = .white
-        progressFill.layer.cornerRadius = 2.5
-        progressFill.translatesAutoresizingMaskIntoConstraints = false
-        progressBackground.addSubview(progressFill)
+        fillView.translatesAutoresizingMaskIntoConstraints = false
+        fillView.backgroundColor = .white
+        fillView.layer.cornerRadius = trackWidth * 0.5
+        trackView.addSubview(fillView)
 
-        percentLabel.textColor = .white
-        percentLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
-        percentLabel.textAlignment = .right
-        percentLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = UIStackView(arrangedSubviews: [iconView, progressBackground, percentLabel])
+        let stack = UIStackView(arrangedSubviews: [iconView, trackView])
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .horizontal
-        stack.spacing = 10
+        stack.axis = .vertical
         stack.alignment = .center
+        stack.spacing = 10
         addSubview(stack)
 
-        let widthConstraint = progressFill.widthAnchor.constraint(equalToConstant: 0)
-        progressFillWidthConstraint = widthConstraint
+        let fillHeight = fillView.heightAnchor.constraint(equalToConstant: 0)
+        fillHeightConstraint = fillHeight
 
         NSLayoutConstraint.activate([
-            iconView.widthAnchor.constraint(equalToConstant: 20),
-            iconView.heightAnchor.constraint(equalToConstant: 20),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
 
-            progressBackground.widthAnchor.constraint(equalToConstant: 110),
-            progressBackground.heightAnchor.constraint(equalToConstant: 5),
+            trackView.widthAnchor.constraint(equalToConstant: trackWidth),
+            trackView.heightAnchor.constraint(equalToConstant: trackHeight),
 
-            progressFill.leadingAnchor.constraint(equalTo: progressBackground.leadingAnchor),
-            progressFill.topAnchor.constraint(equalTo: progressBackground.topAnchor),
-            progressFill.bottomAnchor.constraint(equalTo: progressBackground.bottomAnchor),
-            widthConstraint,
+            fillView.leadingAnchor.constraint(equalTo: trackView.leadingAnchor),
+            fillView.trailingAnchor.constraint(equalTo: trackView.trailingAnchor),
+            fillView.bottomAnchor.constraint(equalTo: trackView.bottomAnchor),
+            fillHeight,
 
-            percentLabel.widthAnchor.constraint(equalToConstant: 38),
-
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14)
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7)
         ])
+
+        updateVisuals(for: 0.5)
     }
 
-    func show(kind: Kind, value: Float) {
+    func show(value: Float) {
         hideWorkItem?.cancel()
+        updateVisuals(for: value)
+
+        UIView.animate(
+            withDuration: 0.12,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            self.alpha = 1.0
+        }
+    }
+
+    func scheduleFadeOut(after delay: TimeInterval = 0.6) {
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0,
+                options: [.beginFromCurrentState, .curveEaseIn]
+            ) {
+                self?.alpha = 0.0
+            }
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func updateVisuals(for value: Float) {
         let clamped = max(0, min(1, value))
         let pct = Int((clamped * 100).rounded())
 
@@ -104,26 +132,11 @@ final class VerticalAdjustHUDView: UIView {
                 symbolName = "speaker.wave.3.fill"
             }
         }
+
         iconView.image = UIImage(
             systemName: symbolName,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         )
-        percentLabel.text = "\(pct)%"
-        progressFillWidthConstraint?.constant = CGFloat(clamped) * 110.0
-
-        UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
-            self.alpha = 1.0
-        }
-    }
-
-    func scheduleFadeOut(after delay: TimeInterval = 0.6) {
-        hideWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseIn]) {
-                self?.alpha = 0.0
-            }
-        }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        fillHeightConstraint?.constant = CGFloat(clamped) * trackHeight
     }
 }
