@@ -1,0 +1,498 @@
+import SwiftUI
+
+struct DriveBrowserView: View {
+    @StateObject private var viewModel = DriveBrowserViewModel()
+    @ObservedObject private var accountStore = AccountStore.shared
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                if accountStore.accounts.isEmpty {
+                    emptyAccountState
+                } else {
+                    searchBarHeader
+                    breadcrumbBar
+                    Divider()
+                    contentBody
+                }
+            }
+            .navigationTitle(viewModel.isSearching ? "Hasil Pencarian" : viewModel.currentFolder.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    accountSwitcherMenu
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    sortMenu
+                    Button(action: {
+                        viewModel.toggleDisplayMode()
+                    }) {
+                        Image(systemName: viewModel.displayMode == .list ? "square.grid.2x2" : "list.bullet")
+                    }
+                    .accessibilityLabel("Ganti Tampilan Daftar/Grid")
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            viewModel.onAppear()
+        }
+        .alert(
+            "Google Drive",
+            isPresented: Binding(
+                get: { viewModel.errorMessage != nil },
+                set: { if !$0 { viewModel.errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                viewModel.errorMessage = nil
+            }
+        } message: {
+            Text(viewModel.errorMessage ?? "")
+        }
+    }
+
+    // MARK: - Toolbar Menus
+
+    private var accountSwitcherMenu: some View {
+        Menu {
+            if accountStore.accounts.isEmpty {
+                Text("Belum ada akun tertaut")
+            } else {
+                ForEach(accountStore.accounts) { account in
+                    Button(action: {
+                        viewModel.switchAccount(account)
+                    }) {
+                        HStack {
+                            Text(account.email)
+                            if accountStore.activeAccount?.accountId == account.accountId {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "person.crop.circle")
+                if let active = accountStore.activeAccount {
+                    Text(active.initials)
+                        .font(.caption.weight(.semibold))
+                }
+            }
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            ForEach(DriveSortOption.allCases) { option in
+                Button(action: {
+                    viewModel.selectSort(option)
+                }) {
+                    HStack {
+                        Text(option.label)
+                        if viewModel.sortOption == option {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+        }
+    }
+
+    // MARK: - Search & Breadcrumbs
+
+    private var searchBarHeader: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("Cari awalan nama...", text: $viewModel.searchText, onCommit: {
+                        viewModel.submitSearch()
+                    })
+                    .font(.subheadline)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+
+                    if !viewModel.searchText.isEmpty || viewModel.isSearching {
+                        Button(action: {
+                            viewModel.clearSearch()
+                        }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color(UIColor.secondarySystemBackground))
+                .cornerRadius(10)
+
+                Button("Cari") {
+                    viewModel.submitSearch()
+                }
+                .font(.subheadline.weight(.semibold))
+            }
+
+            if !viewModel.searchText.isEmpty || viewModel.isSearching {
+                Picker("Cakupan", selection: Binding(
+                    get: { viewModel.searchScope },
+                    set: { viewModel.changeSearchScope($0) }
+                )) {
+                    ForEach(SearchScopeMode.allCases) { scope in
+                        Text(scope.rawValue).tag(scope)
+                    }
+                }
+                .pickerStyle(SegmentedPickerStyle())
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var breadcrumbBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(viewModel.folderStack.enumerated()), id: \.element.id) { idx, crumb in
+                    if idx > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Button(action: {
+                        viewModel.jumpToCrumb(crumb)
+                    }) {
+                        Text(crumb.name)
+                            .font(.caption.weight(idx == viewModel.folderStack.count - 1 ? .semibold : .regular))
+                            .foregroundColor(idx == viewModel.folderStack.count - 1 ? .primary : .accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(
+                                idx == viewModel.folderStack.count - 1
+                                    ? Color(UIColor.tertiarySystemFill)
+                                    : Color.clear
+                            )
+                            .cornerRadius(6)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                if !viewModel.items.isEmpty {
+                    Text("\(viewModel.items.count) item\(viewModel.hasMorePages ? "+" : "")")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Content Area
+
+    @ViewBuilder
+    private var contentBody: some View {
+        if viewModel.isLoading && viewModel.items.isEmpty {
+            VStack(spacing: 12) {
+                Spacer()
+                ProgressView()
+                Text("Memuat Google Drive...")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+        } else if viewModel.items.isEmpty {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Image(systemName: viewModel.isSearching ? "magnifyingglass" : "folder")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                        .padding(.top, 60)
+                    Text(viewModel.isSearching ? "Tidak ada file dengan awalan tersebut." : "Folder ini kosong.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Button("Muat Ulang") {
+                        viewModel.reloadCurrentView()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable {
+                await viewModel.refresh()
+            }
+        } else if viewModel.displayMode == .list {
+            listView
+        } else {
+            gridView
+        }
+    }
+
+    private var listView: some View {
+        List {
+            ForEach(viewModel.items) { item in
+                Button(action: {
+                    viewModel.handleItemTap(item)
+                }) {
+                    DriveListRowView(
+                        item: item,
+                        accountId: accountStore.activeAccount?.accountId ?? ""
+                    )
+                }
+                .buttonStyle(PlainButtonStyle())
+                .onAppear {
+                    viewModel.loadMoreIfNeeded(currentItem: item)
+                }
+            }
+
+            if viewModel.isLoadingMore {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Text("Memuat halaman berikutnya...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .listStyle(PlainListStyle())
+        .refreshable {
+            await viewModel.refresh()
+        }
+    }
+
+    private var gridView: some View {
+        ScrollView {
+            LazyVGrid(columns: gridColumns, spacing: 12) {
+                ForEach(viewModel.items) { item in
+                    Button(action: {
+                        viewModel.handleItemTap(item)
+                    }) {
+                        DriveGridCellView(
+                            item: item,
+                            accountId: accountStore.activeAccount?.accountId ?? ""
+                        )
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .onAppear {
+                        viewModel.loadMoreIfNeeded(currentItem: item)
+                    }
+                }
+            }
+            .padding(12)
+
+            if viewModel.isLoadingMore {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Memuat halaman berikutnya...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 12)
+            }
+        }
+        .refreshable {
+            await viewModel.refresh()
+        }
+    }
+
+    private var emptyAccountState: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "externaldrive.badge.person.crop")
+                .font(.system(size: 48))
+                .foregroundColor(.secondary)
+            Text("Belum Ada Akun Google Drive")
+                .font(.headline)
+            Text("Buka tab Akun di bawah untuk menautkan akun Google Drive kamu.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Spacer()
+        }
+    }
+}
+
+// MARK: - List Row, Grid Cell & Async Thumbnail
+
+private struct DriveListRowView: View {
+    let item: DriveItem
+    let accountId: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            DriveThumbnailView(item: item, accountId: accountId, size: CGSize(width: 48, height: 48))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(item.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                    if item.isShortcut {
+                        Image(systemName: "arrow.uturn.right.circle.fill")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if item.isFolder {
+                        Text("Folder")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else {
+                        if !item.formattedSize.isEmpty {
+                            Text(item.formattedSize)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        if let dur = item.formattedDuration {
+                            Text(dur)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        if !item.fileExtension.isEmpty {
+                            Text(item.fileExtension.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if item.isFolder {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct DriveGridCellView: View {
+    let item: DriveItem
+    let accountId: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                DriveThumbnailView(item: item, accountId: accountId, size: CGSize(width: 108, height: 84))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 84)
+
+                if let dur = item.formattedDuration {
+                    Text(dur)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.7))
+                        .cornerRadius(4)
+                        .padding(4)
+                }
+            }
+
+            Text(item.name)
+                .font(.caption.weight(.medium))
+                .foregroundColor(.primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !item.formattedSize.isEmpty {
+                Text(item.formattedSize)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else if item.isFolder {
+                Text(item.isShortcut ? "Shortcut Folder" : "Folder")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(6)
+        .background(Color(UIColor.secondarySystemBackground))
+        .cornerRadius(10)
+    }
+}
+
+private struct DriveThumbnailView: View {
+    let item: DriveItem
+    let accountId: String
+    let size: CGSize
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(fallbackBackgroundColor)
+
+            if let img = image {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                VStack(spacing: 2) {
+                    Image(systemName: item.fallbackSymbolName)
+                        .font(.system(size: min(size.width, size.height) * 0.42))
+                        .foregroundColor(fallbackIconColor)
+                    if item.isVideo && !item.fileExtension.isEmpty && size.height >= 70 {
+                        Text(item.fileExtension.uppercased())
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(fallbackIconColor)
+                    }
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .cornerRadius(8)
+        .task(id: item.cacheKey) {
+            guard !item.isFolder, item.thumbnailLink != nil, !accountId.isEmpty else {
+                image = nil
+                return
+            }
+            if let cached = DriveImagePipeline.shared.cachedThumbnail(for: item) {
+                image = cached
+                return
+            }
+            let loaded = await DriveImagePipeline.shared.loadThumbnail(for: item, accountId: accountId)
+            if !Task.isCancelled {
+                image = loaded
+            }
+        }
+    }
+
+    private var fallbackBackgroundColor: Color {
+        if item.isFolder { return Color.blue.opacity(0.14) }
+        if item.isVideo { return Color.purple.opacity(0.14) }
+        if item.isImage { return Color.green.opacity(0.14) }
+        if item.isSubtitle { return Color.orange.opacity(0.14) }
+        return Color.gray.opacity(0.14)
+    }
+
+    private var fallbackIconColor: Color {
+        if item.isFolder { return .blue }
+        if item.isVideo { return .purple }
+        if item.isImage { return .green }
+        if item.isSubtitle { return .orange }
+        return .gray
+    }
+}

@@ -9,6 +9,7 @@ final class AccountsViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var statusBannerMessage: String?
     @Published var accountPendingDeletion: DriveAccount?
+    @Published private(set) var imageCacheBytes: Int64 = 0
     @Published private(set) var nowTick: Date = Date()
 
     private var timer: Timer?
@@ -21,6 +22,17 @@ final class AccountsViewModel: ObservableObject {
         }
         RunLoop.main.add(newTimer, forMode: .common)
         timer = newTimer
+        refreshImageCacheSize()
+    }
+
+    func refreshImageCacheSize() {
+        imageCacheBytes = DriveImagePipeline.shared.diskCacheSizeBytes()
+    }
+
+    func clearImageCache() {
+        DriveImagePipeline.shared.clearAllCaches()
+        refreshImageCacheSize()
+        statusBannerMessage = "Cache gambar memori & disk berhasil dibersihkan."
     }
 
     deinit {

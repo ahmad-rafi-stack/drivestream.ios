@@ -24,11 +24,15 @@ struct AccountsView: View {
 
                 linkedAccountsSection
                 addAccountSection
+                cacheSection
                 m1VerificationSection
             }
             .listStyle(InsetGroupedListStyle())
             .navigationTitle("Akun Google Drive")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                viewModel.refreshImageCacheSize()
+            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .alert(
@@ -237,6 +241,37 @@ struct AccountsView: View {
             .buttonStyle(.borderedProminent)
             .disabled(viewModel.isSigningIn)
         }
+    }
+
+    private var cacheSection: some View {
+        Section(
+            header: Text("Penyimpanan Cache Gambar"),
+            footer: Text("Cache memori (maks. 50 MB) otomatis dibersihkan saat background/memory warning; cache disk dibatasi maks. 150 MB.")
+        ) {
+            HStack {
+                Text("Ukuran Cache Disk")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(formatBytes(viewModel.imageCacheBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+            }
+
+            Button(role: .destructive, action: {
+                viewModel.clearImageCache()
+            }) {
+                HStack {
+                    Image(systemName: "trash")
+                    Text("Bersihkan Cache Gambar")
+                }
+            }
+        }
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
     }
 
     private var m1VerificationSection: some View {

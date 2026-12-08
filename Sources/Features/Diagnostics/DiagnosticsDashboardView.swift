@@ -4,12 +4,14 @@ struct DiagnosticsDashboardView: View {
     @StateObject private var viewModel = DiagnosticsViewModel()
     @ObservedObject private var metrics = SystemMetricsMonitor.shared
     @ObservedObject private var sessionMarker = SessionMarker.shared
+    @State private var imageCacheBytes: Int64 = 0
 
     var body: some View {
         NavigationView {
             List {
                 mpvSection
                 hudSection
+                toolsAndCacheSection
                 keychainSection
                 logSection
             }
@@ -30,6 +32,7 @@ struct DiagnosticsDashboardView: View {
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
             viewModel.onAppear()
+            imageCacheBytes = DriveImagePipeline.shared.diskCacheSizeBytes()
         }
         .alert(
             "Ekspor Log",
@@ -164,6 +167,32 @@ struct DiagnosticsDashboardView: View {
                         prev.lastFootprintMB
                     )
                 )
+            }
+        }
+    }
+
+    // MARK: - 2.5 Tools & Image Cache
+
+    private var toolsAndCacheSection: some View {
+        Section(header: Text("Alat Uji & Cache Gambar")) {
+            NavigationLink(destination: SpikeLabView(embedInNavigationView: false)) {
+                HStack {
+                    Image(systemName: "play.rectangle.fill")
+                        .foregroundColor(.blue)
+                    Text("Buka M0.5 Spike Lab (Lokal & Manual)")
+                }
+            }
+
+            kvRow(title: "Cache Disk Gambar", value: formatByteCount(imageCacheBytes))
+
+            Button(role: .destructive, action: {
+                DriveImagePipeline.shared.clearAllCaches()
+                imageCacheBytes = DriveImagePipeline.shared.diskCacheSizeBytes()
+            }) {
+                HStack {
+                    Image(systemName: "trash")
+                    Text("Bersihkan Cache Gambar")
+                }
             }
         }
     }

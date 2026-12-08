@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SpikeLabView: View {
+    var embedInNavigationView: Bool = true
+
     @StateObject private var viewModel = SpikeLabViewModel()
     @ObservedObject private var activeSessionStore = ActiveSessionStore.shared
     @ObservedObject private var accountStore = AccountStore.shared
@@ -8,22 +10,16 @@ struct SpikeLabView: View {
     @State private var showTokenPlaintext = false
 
     var body: some View {
-        NavigationView {
-            List {
-                if let session = activeSessionStore.activeSession {
-                    recoveryBannerSection(session)
+        Group {
+            if embedInNavigationView {
+                NavigationView {
+                    spikeListContent
                 }
-
-                rendererSection
-                localSpikeSection
-                driveSpikeSection
-                baselineMetricsSection
+                .navigationViewStyle(StackNavigationViewStyle())
+            } else {
+                spikeListContent
             }
-            .listStyle(InsetGroupedListStyle())
-            .navigationTitle("M0.5 Spike Lab")
-            .navigationBarTitleDisplayMode(.inline)
         }
-        .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
             viewModel.refreshInstanceCounters()
             activeSessionStore.reloadActiveSession()
@@ -41,6 +37,22 @@ struct SpikeLabView: View {
         } message: {
             Text(viewModel.alertMessage ?? "")
         }
+    }
+
+    private var spikeListContent: some View {
+        List {
+            if let session = activeSessionStore.activeSession {
+                recoveryBannerSection(session)
+            }
+
+            rendererSection
+            localSpikeSection
+            driveSpikeSection
+            baselineMetricsSection
+        }
+        .listStyle(InsetGroupedListStyle())
+        .navigationTitle("M0.5 Spike Lab")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - Cold-Start / Jetsam Recovery Banner (§6)
