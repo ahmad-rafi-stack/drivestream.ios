@@ -31,8 +31,14 @@ struct DiagnosticsDashboardView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
+            SystemMetricsMonitor.shared.beginObserving()
             viewModel.onAppear()
-            imageCacheBytes = DriveImagePipeline.shared.diskCacheSizeBytes()
+            Task {
+                imageCacheBytes = await DriveImagePipeline.shared.diskCacheSizeBytesAsync()
+            }
+        }
+        .onDisappear {
+            SystemMetricsMonitor.shared.endObserving()
         }
         .alert(
             "Ekspor Log",

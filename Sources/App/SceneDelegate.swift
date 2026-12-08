@@ -33,8 +33,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
-        SystemMetricsMonitor.shared.start()
-        SystemMetricsMonitor.shared.refreshNow()
+        SystemMetricsMonitor.shared.handleDidBecomeActive()
         let footprintMB = Double(SystemMetricsMonitor.currentPhysFootprintBytes()) / (1024.0 * 1024.0)
         SessionMarker.shared.markForegroundActive(currentFootprintMB: footprintMB)
         DiagnosticLogger.shared.log(.info, category: "Lifecycle", "Scene became active")
@@ -47,7 +46,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidEnterBackground(_ scene: UIScene) {
         let footprintMB = Double(SystemMetricsMonitor.currentPhysFootprintBytes()) / (1024.0 * 1024.0)
         SessionMarker.shared.markBackgrounded(currentFootprintMB: footprintMB)
-        SystemMetricsMonitor.shared.stop()
+        SystemMetricsMonitor.shared.handleDidEnterBackground()
         DiagnosticLogger.shared.log(
             .info,
             category: "Lifecycle",

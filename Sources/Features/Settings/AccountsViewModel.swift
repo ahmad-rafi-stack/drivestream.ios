@@ -14,7 +14,20 @@ final class AccountsViewModel: ObservableObject {
 
     private var timer: Timer?
 
-    init() {
+    init() {}
+
+    func onAppear() {
+        nowTick = Date()
+        startTimerIfNeeded()
+        refreshImageCacheSize()
+    }
+
+    func onDisappear() {
+        stopTimer()
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil else { return }
         let newTimer = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.nowTick = Date()
@@ -22,11 +35,18 @@ final class AccountsViewModel: ObservableObject {
         }
         RunLoop.main.add(newTimer, forMode: .common)
         timer = newTimer
-        refreshImageCacheSize()
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     func refreshImageCacheSize() {
-        imageCacheBytes = DriveImagePipeline.shared.diskCacheSizeBytes()
+        Task {
+            let bytes = await DriveImagePipeline.shared.diskCacheSizeBytesAsync()
+            self.imageCacheBytes = bytes
+        }
     }
 
     func clearImageCache() {

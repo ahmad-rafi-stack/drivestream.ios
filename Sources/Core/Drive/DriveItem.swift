@@ -108,11 +108,15 @@ struct DriveItem: Identifiable, Equatable {
         return "\(effectiveId)_\(modifiedTime ?? "0")"
     }
 
-    var formattedSize: String {
-        guard let size = size, size > 0 else { return "" }
+    private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: size)
+        return formatter
+    }()
+
+    var formattedSize: String {
+        guard let size = size, size > 0 else { return "" }
+        return Self.byteFormatter.string(fromByteCount: size)
     }
 
     var formattedDuration: String? {

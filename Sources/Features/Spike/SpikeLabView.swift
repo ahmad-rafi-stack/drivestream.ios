@@ -21,8 +21,12 @@ struct SpikeLabView: View {
             }
         }
         .onAppear {
+            SystemMetricsMonitor.shared.beginObserving()
             viewModel.refreshInstanceCounters()
             activeSessionStore.reloadActiveSession()
+        }
+        .onDisappear {
+            SystemMetricsMonitor.shared.endObserving()
         }
         .alert(
             "M0.5 Spike",

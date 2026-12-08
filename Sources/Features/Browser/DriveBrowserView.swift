@@ -18,6 +18,9 @@ struct DriveBrowserView: View {
                 } else {
                     searchBarHeader
                     breadcrumbBar
+                    if viewModel.isLoading && !viewModel.items.isEmpty {
+                        inlineLoadingStrip
+                    }
                     Divider()
                     contentBody
                 }
@@ -28,12 +31,16 @@ struct DriveBrowserView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     accountSwitcherMenu
                 }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     sortMenu
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: {
                         viewModel.toggleDisplayMode()
                     }) {
                         Image(systemName: viewModel.displayMode == .list ? "square.grid.2x2" : "list.bullet")
+                            .frame(minWidth: 34, minHeight: 34)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Ganti Tampilan Daftar/Grid")
                 }
@@ -86,6 +93,8 @@ struct DriveBrowserView: View {
                         .font(.caption.weight(.semibold))
                 }
             }
+            .frame(minWidth: 36, minHeight: 34)
+            .contentShape(Rectangle())
         }
     }
 
@@ -105,43 +114,46 @@ struct DriveBrowserView: View {
             }
         } label: {
             Image(systemName: "arrow.up.arrow.down")
+                .frame(minWidth: 34, minHeight: 34)
+                .contentShape(Rectangle())
         }
     }
 
-    // MARK: - Search & Breadcrumbs
+    // MARK: - Real-Time Search & Breadcrumbs
 
     private var searchBarHeader: some View {
         VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(.secondary)
-                    TextField("Cari awalan nama...", text: $viewModel.searchText, onCommit: {
-                        viewModel.submitSearch()
-                    })
-                    .font(.subheadline)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.secondary)
 
-                    if !viewModel.searchText.isEmpty || viewModel.isSearching {
-                        Button(action: {
-                            viewModel.clearSearch()
-                        }) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(.secondary)
-                        }
+                TextField("Cari awalan nama...", text: $viewModel.searchText, onCommit: {
+                    viewModel.submitSearchImmediately()
+                })
+                .font(.subheadline)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+
+                if viewModel.isLoading && viewModel.isSearching {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                }
+
+                if !viewModel.searchText.isEmpty || viewModel.isSearching {
+                    Button(action: {
+                        viewModel.clearSearch()
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.secondary)
+                            .frame(minWidth: 28, minHeight: 28)
+                            .contentShape(Rectangle())
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color(UIColor.secondarySystemBackground))
-                .cornerRadius(10)
-
-                Button("Cari") {
-                    viewModel.submitSearch()
-                }
-                .font(.subheadline.weight(.semibold))
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(UIColor.secondarySystemBackground))
+            .cornerRadius(10)
 
             if !viewModel.searchText.isEmpty || viewModel.isSearching {
                 Picker("Cakupan", selection: Binding(
@@ -182,6 +194,7 @@ struct DriveBrowserView: View {
                                     : Color.clear
                             )
                             .cornerRadius(6)
+                            .contentShape(Rectangle())
                     }
                 }
 
@@ -198,6 +211,20 @@ struct DriveBrowserView: View {
         }
     }
 
+    private var inlineLoadingStrip: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .scaleEffect(0.8)
+            Text(viewModel.isSearching ? "Mencari di Google Drive..." : "Memuat ulang...")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color(UIColor.secondarySystemBackground))
+    }
+
     // MARK: - Content Area
 
     @ViewBuilder
@@ -206,11 +233,12 @@ struct DriveBrowserView: View {
             VStack(spacing: 12) {
                 Spacer()
                 ProgressView()
-                Text("Memuat Google Drive...")
+                Text(viewModel.isSearching ? "Mencari di Google Drive..." : "Memuat Google Drive...")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 Spacer()
             }
+            .frame(maxWidth: .infinity)
         } else if viewModel.items.isEmpty {
             ScrollView {
                 VStack(spacing: 12) {
@@ -222,7 +250,7 @@ struct DriveBrowserView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                     Button("Muat Ulang") {
-                        viewModel.reloadCurrentView()
+                        viewModel.reloadCurrentView(clearExistingItems: false)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -241,6 +269,7 @@ struct DriveBrowserView: View {
     private var listView: some View {
         List {
             ForEach(viewModel.items) { item in
+                // Native List Button preserves iOS 15 touch highlight; DriveListRowView sets explicit .primary/.secondary colors.
                 Button(action: {
                     viewModel.handleItemTap(item)
                 }) {
@@ -249,7 +278,6 @@ struct DriveBrowserView: View {
                         accountId: accountStore.activeAccount?.accountId ?? ""
                     )
                 }
-                .buttonStyle(PlainButtonStyle())
                 .onAppear {
                     viewModel.loadMoreIfNeeded(currentItem: item)
                 }
@@ -382,7 +410,9 @@ private struct DriveListRowView: View {
                     .foregroundColor(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 }
 
@@ -428,6 +458,7 @@ private struct DriveGridCellView: View {
         .padding(6)
         .background(Color(UIColor.secondarySystemBackground))
         .cornerRadius(10)
+        .contentShape(Rectangle())
     }
 }
 

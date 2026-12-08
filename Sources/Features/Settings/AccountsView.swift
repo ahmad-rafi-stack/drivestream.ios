@@ -31,7 +31,10 @@ struct AccountsView: View {
             .navigationTitle("Akun Google Drive")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                viewModel.refreshImageCacheSize()
+                viewModel.onAppear()
+            }
+            .onDisappear {
+                viewModel.onDisappear()
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())

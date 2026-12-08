@@ -39,6 +39,12 @@ final class DriveBrowserViewModel: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var lastLoadedAccountId: String?
 
+    // In-memory folder cache for instant back/breadcrumb navigation (cleared on pull-to-refresh or account switch)
+    private var folderCache: [String: DriveListPage] = [:]
+    // Snapshot of current folder items before entering search for instant 0ms restore when search is cleared
+    private var preSearchSnapshot: DriveListPage?
+    private var suppressSearchPipeline: Bool = false
+
     var currentFolder: FolderCrumb {
         return folderStack.last ?? FolderCrumb(id: "root", name: "My Drive")
     }
@@ -57,6 +63,17 @@ final class DriveBrowserViewModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Lightweight real-time search with 380 ms debounce + automatic cancellation of previous request
+        $searchText
+            .dropFirst()
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .removeDuplicates()
+            .debounce(for: .milliseconds(380), scheduler: DispatchQueue.main)
+            .sink { [weak self] trimmedQuery in
+                self?.handleDebouncedSearchText(trimmedQuery)
+            }
+            .store(in: &cancellables)
     }
 
     func onAppear() {
@@ -73,7 +90,11 @@ final class DriveBrowserViewModel: ObservableObject {
     func selectSort(_ option: DriveSortOption) {
         guard sortOption != option else { return }
         sortOption = option
-        reloadCurrentView()
+        if !isSearching, let cached = cachedPageForCurrentFolder() {
+            applyLoadedPage(cached)
+            return
+        }
+        reloadCurrentView(clearExistingItems: false)
     }
 
     func toggleDisplayMode() {
@@ -85,59 +106,70 @@ final class DriveBrowserViewModel: ObservableObject {
     func openFolder(id: String, name: String) {
         clearSearchWithoutReload()
         folderStack.append(FolderCrumb(id: id, name: name))
-        reloadCurrentView()
+        loadCurrentFolderWithCacheFallback()
     }
 
     func jumpToCrumb(_ crumb: FolderCrumb) {
         guard let idx = folderStack.firstIndex(of: crumb) else { return }
+        if idx == folderStack.count - 1 && !isSearching {
+            return
+        }
         clearSearchWithoutReload()
         folderStack = Array(folderStack.prefix(idx + 1))
-        reloadCurrentView()
+        loadCurrentFolderWithCacheFallback()
     }
 
     func navigateUp() {
         guard folderStack.count > 1 else { return }
         clearSearchWithoutReload()
         folderStack.removeLast()
-        reloadCurrentView()
+        loadCurrentFolderWithCacheFallback()
     }
 
-    // MARK: - Search
+    // MARK: - Real-Time Search
 
-    func submitSearch() {
+    /// Invoked immediately on keyboard Return (bypasses remaining debounce wait).
+    func submitSearchImmediately() {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            clearSearch()
-            return
-        }
-        activeSearchQuery = trimmed
-        reloadCurrentView()
+        handleDebouncedSearchText(trimmed)
     }
 
     func clearSearch() {
+        suppressSearchPipeline = true
         searchText = ""
-        activeSearchQuery = nil
-        reloadCurrentView()
+        suppressSearchPipeline = false
+        exitSearchAndRestoreFolder()
     }
 
     func changeSearchScope(_ scope: SearchScopeMode) {
         guard searchScope != scope else { return }
         searchScope = scope
         if activeSearchQuery != nil {
-            reloadCurrentView()
+            reloadCurrentView(clearExistingItems: false)
         }
     }
 
     // MARK: - Loading & Pagination
 
     func refresh() async {
-        await performInitialLoad()
+        if !isSearching, let key = cacheKeyForCurrentFolder() {
+            folderCache.removeValue(forKey: key)
+        }
+        await performInitialLoad(clearExistingItems: false)
     }
 
-    func reloadCurrentView() {
+    func reloadCurrentView(clearExistingItems: Bool = false) {
         loadTask?.cancel()
+        if clearExistingItems {
+            items = []
+            nextPageToken = nil
+            hasMorePages = false
+        }
+        isLoading = true
+        errorMessage = nil
+
         loadTask = Task {
-            await performInitialLoad()
+            await performInitialLoad(clearExistingItems: false)
         }
     }
 
@@ -180,32 +212,105 @@ final class DriveBrowserViewModel: ObservableObject {
         errorMessage = "Tipe file '\(item.name)' belum didukung untuk diputar di DriveStream."
     }
 
+    // MARK: - Private Search & Cache Helpers
+
+    private func handleDebouncedSearchText(_ trimmedQuery: String) {
+        guard !suppressSearchPipeline else { return }
+
+        if trimmedQuery.isEmpty {
+            if activeSearchQuery != nil {
+                exitSearchAndRestoreFolder()
+            }
+            return
+        }
+
+        if activeSearchQuery == nil {
+            preSearchSnapshot = DriveListPage(items: items, nextPageToken: nextPageToken)
+        }
+
+        guard activeSearchQuery != trimmedQuery else { return }
+        activeSearchQuery = trimmedQuery
+        reloadCurrentView(clearExistingItems: false)
+    }
+
+    private func exitSearchAndRestoreFolder() {
+        loadTask?.cancel()
+        activeSearchQuery = nil
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+
+        if let snapshot = preSearchSnapshot {
+            preSearchSnapshot = nil
+            applyLoadedPage(snapshot)
+        } else if let cached = cachedPageForCurrentFolder() {
+            applyLoadedPage(cached)
+        } else {
+            reloadCurrentView(clearExistingItems: true)
+        }
+    }
+
+    private func loadCurrentFolderWithCacheFallback() {
+        if let cached = cachedPageForCurrentFolder() {
+            loadTask?.cancel()
+            isLoading = false
+            isLoadingMore = false
+            errorMessage = nil
+            applyLoadedPage(cached)
+            return
+        }
+        reloadCurrentView(clearExistingItems: true)
+    }
+
+    private func cacheKeyForCurrentFolder() -> String? {
+        guard let accId = AccountStore.shared.activeAccount?.accountId else { return nil }
+        return "\(accId)::\(currentFolder.id)::\(sortOption.rawValue)"
+    }
+
+    private func cachedPageForCurrentFolder() -> DriveListPage? {
+        guard let key = cacheKeyForCurrentFolder() else { return nil }
+        return folderCache[key]
+    }
+
+    private func applyLoadedPage(_ page: DriveListPage) {
+        items = applyClientFallbackSortIfNeeded(page.items)
+        nextPageToken = page.nextPageToken
+        hasMorePages = (page.nextPageToken != nil)
+    }
+
     // MARK: - Private Loading Implementation
 
     private func handleAccountChanged(_ newAccountId: String?) {
         lastLoadedAccountId = newAccountId
         loadTask?.cancel()
+        folderCache.removeAll()
+        preSearchSnapshot = nil
         folderStack = [FolderCrumb(id: "root", name: "My Drive")]
         clearSearchWithoutReload()
         items = []
         nextPageToken = nil
         hasMorePages = false
         errorMessage = nil
+        isLoading = false
 
         guard newAccountId != nil else { return }
-        reloadCurrentView()
+        reloadCurrentView(clearExistingItems: true)
     }
 
     private func clearSearchWithoutReload() {
+        suppressSearchPipeline = true
         searchText = ""
         activeSearchQuery = nil
+        preSearchSnapshot = nil
+        suppressSearchPipeline = false
     }
 
-    private func performInitialLoad() async {
+    private func performInitialLoad(clearExistingItems: Bool) async {
         guard let account = AccountStore.shared.activeAccount else {
             items = []
             hasMorePages = false
             nextPageToken = nil
+            isLoading = false
             return
         }
 
@@ -213,19 +318,30 @@ final class DriveBrowserViewModel: ObservableObject {
             errorMessage = "Akun \(account.email) perlu login ulang di tab Akun."
             items = []
             hasMorePages = false
+            isLoading = false
             return
         }
 
+        if clearExistingItems {
+            items = []
+        }
         isLoading = true
         errorMessage = nil
         nextPageToken = nil
 
+        let cacheKeyAtStart = isSearching ? nil : cacheKeyForCurrentFolder()
+
         do {
             let page = try await fetchPage(accountId: account.accountId, pageToken: nil)
             guard !Task.isCancelled else { return }
-            items = applyClientFallbackSortIfNeeded(page.items)
-            nextPageToken = page.nextPageToken
-            hasMorePages = (page.nextPageToken != nil)
+            let sortedPage = DriveListPage(
+                items: applyClientFallbackSortIfNeeded(page.items),
+                nextPageToken: page.nextPageToken
+            )
+            if let key = cacheKeyAtStart {
+                folderCache[key] = sortedPage
+            }
+            applyLoadedPage(sortedPage)
         } catch is CancellationError {
             return
         } catch {
@@ -244,6 +360,8 @@ final class DriveBrowserViewModel: ObservableObject {
         }
 
         isLoadingMore = true
+        let cacheKeyAtStart = isSearching ? nil : cacheKeyForCurrentFolder()
+
         do {
             let page = try await fetchPage(accountId: account.accountId, pageToken: token)
             guard !Task.isCancelled else { return }
@@ -254,9 +372,14 @@ final class DriveBrowserViewModel: ObservableObject {
                 existingIds.insert(newItem.id)
                 merged.append(newItem)
             }
-            items = applyClientFallbackSortIfNeeded(merged)
-            nextPageToken = page.nextPageToken
-            hasMorePages = (page.nextPageToken != nil)
+            let mergedPage = DriveListPage(
+                items: applyClientFallbackSortIfNeeded(merged),
+                nextPageToken: page.nextPageToken
+            )
+            if let key = cacheKeyAtStart {
+                folderCache[key] = mergedPage
+            }
+            applyLoadedPage(mergedPage)
         } catch is CancellationError {
             return
         } catch {

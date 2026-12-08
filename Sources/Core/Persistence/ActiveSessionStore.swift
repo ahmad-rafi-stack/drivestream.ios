@@ -40,6 +40,8 @@ final class ActiveSessionStore: ObservableObject {
     @Published private(set) var activeSession: ActivePlayerSession?
 
     private let queue = DispatchQueue(label: "com.rafi.drivestream.persistence", qos: .utility)
+    private let cacheLock = NSLock()
+    private var watchRecordsCache: [String: WatchRecord] = [:]
     private let fileManager = FileManager.default
     private let activeSessionURL: URL
     private let watchRecordsURL: URL
@@ -62,6 +64,7 @@ final class ActiveSessionStore: ObservableObject {
 
         let loaded = loadActiveSessionFromDisk()
         activeSession = loaded
+        watchRecordsCache = loadWatchRecordsFromDisk()
     }
 
     func reloadActiveSession() {
@@ -120,10 +123,13 @@ final class ActiveSessionStore: ObservableObject {
         )
         let key = "\(accountId)::\(fileId)"
 
+        cacheLock.lock()
+        watchRecordsCache[key] = record
+        let snapshotMap = watchRecordsCache
+        cacheLock.unlock()
+
         let work = {
-            var map = self.loadWatchRecordsFromDisk()
-            map[key] = record
-            if let data = try? self.encoder.encode(map) {
+            if let data = try? self.encoder.encode(snapshotMap) {
                 try? data.write(to: self.watchRecordsURL, options: .atomic)
             }
         }
@@ -136,9 +142,9 @@ final class ActiveSessionStore: ObservableObject {
 
     func loadWatchRecord(accountId: String, fileId: String) -> WatchRecord? {
         let key = "\(accountId)::\(fileId)"
-        return queue.sync {
-            loadWatchRecordsFromDisk()[key]
-        }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return watchRecordsCache[key]
     }
 
     private func loadActiveSessionFromDisk() -> ActivePlayerSession? {

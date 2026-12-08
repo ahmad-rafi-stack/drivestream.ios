@@ -3,63 +3,81 @@ import Darwin
 import Foundation
 import os
 
+struct SystemMetricsSnapshot: Equatable {
+    var physFootprintBytes: UInt64 = 0
+    var peakFootprintBytes: UInt64 = 0
+    var availableMemoryBytes: UInt64 = 0
+    var physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    var lastUpdatedAt: Date = Date()
+}
+
 final class SystemMetricsMonitor: ObservableObject {
     static let shared = SystemMetricsMonitor()
 
-    @Published private(set) var physFootprintBytes: UInt64 = 0
-    @Published private(set) var peakFootprintBytes: UInt64 = 0
-    @Published private(set) var availableMemoryBytes: UInt64 = 0
-    @Published private(set) var physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
-    @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
-    @Published private(set) var lastUpdatedAt: Date = Date()
+    /// Single @Published snapshot so updates emit at most 1 objectWillChange per tick (down from 5/sec),
+    /// and 0/sec when no diagnostics HUD screen is currently visible.
+    @Published private(set) var snapshot = SystemMetricsSnapshot()
+
+    var physFootprintBytes: UInt64 { snapshot.physFootprintBytes }
+    var peakFootprintBytes: UInt64 { snapshot.peakFootprintBytes }
+    var availableMemoryBytes: UInt64 { snapshot.availableMemoryBytes }
+    var physicalMemoryBytes: UInt64 { snapshot.physicalMemoryBytes }
+    var thermalState: ProcessInfo.ThermalState { snapshot.thermalState }
+    var lastUpdatedAt: Date { snapshot.lastUpdatedAt }
 
     private var timer: Timer?
     private var thermalObserver: NSObjectProtocol?
+    private var activeObserverCount: Int = 0
+    private var isInBackground: Bool = false
 
     private init() {
+        registerThermalObserverIfNeeded()
         refreshNow()
     }
 
-    func start() {
+    func beginObserving() {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.start() }
+            DispatchQueue.main.async { [weak self] in self?.beginObserving() }
             return
         }
-
-        if thermalObserver == nil {
-            thermalObserver = NotificationCenter.default.addObserver(
-                forName: ProcessInfo.thermalStateDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self else { return }
-                let newState = ProcessInfo.processInfo.thermalState
-                self.thermalState = newState
-                DiagnosticLogger.shared.log(
-                    newState == .serious || newState == .critical ? .warning : .info,
-                    category: "Thermal",
-                    "Thermal state changed to \(Self.thermalStateLabel(for: newState))"
-                )
-            }
-        }
-
-        if timer == nil {
-            let newTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-                self?.refreshNow()
-            }
-            RunLoop.main.add(newTimer, forMode: .common)
-            timer = newTimer
-        }
+        activeObserverCount += 1
         refreshNow()
+        if !isInBackground {
+            startTimerIfNeeded()
+        }
     }
 
-    func stop() {
+    func endObserving() {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.stop() }
+            DispatchQueue.main.async { [weak self] in self?.endObserving() }
             return
         }
-        timer?.invalidate()
-        timer = nil
+        activeObserverCount = max(0, activeObserverCount - 1)
+        if activeObserverCount == 0 {
+            stopTimer()
+        }
+    }
+
+    func handleDidBecomeActive() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.handleDidBecomeActive() }
+            return
+        }
+        isInBackground = false
+        if activeObserverCount > 0 {
+            refreshNow()
+            startTimerIfNeeded()
+        }
+    }
+
+    func handleDidEnterBackground() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.handleDidEnterBackground() }
+            return
+        }
+        isInBackground = true
+        stopTimer()
     }
 
     func refreshNow() {
@@ -68,13 +86,15 @@ final class SystemMetricsMonitor: ObservableObject {
         let thermal = ProcessInfo.processInfo.thermalState
 
         let apply = {
-            self.physFootprintBytes = footprint
-            if footprint > self.peakFootprintBytes {
-                self.peakFootprintBytes = footprint
+            var next = self.snapshot
+            next.physFootprintBytes = footprint
+            if footprint > next.peakFootprintBytes {
+                next.peakFootprintBytes = footprint
             }
-            self.availableMemoryBytes = available
-            self.thermalState = thermal
-            self.lastUpdatedAt = Date()
+            next.availableMemoryBytes = available
+            next.thermalState = thermal
+            next.lastUpdatedAt = Date()
+            self.snapshot = next
         }
 
         if Thread.isMainThread {
@@ -82,6 +102,41 @@ final class SystemMetricsMonitor: ObservableObject {
         } else {
             DispatchQueue.main.async(execute: apply)
         }
+    }
+
+    private func registerThermalObserverIfNeeded() {
+        guard thermalObserver == nil else { return }
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            let newState = ProcessInfo.processInfo.thermalState
+            var next = self.snapshot
+            next.thermalState = newState
+            next.lastUpdatedAt = Date()
+            self.snapshot = next
+            DiagnosticLogger.shared.log(
+                newState == .serious || newState == .critical ? .warning : .info,
+                category: "Thermal",
+                "Thermal state changed to \(Self.thermalStateLabel(for: newState))"
+            )
+        }
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil else { return }
+        let newTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshNow()
+        }
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     static func currentPhysFootprintBytes() -> UInt64 {

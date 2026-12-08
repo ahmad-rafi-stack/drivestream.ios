@@ -8,7 +8,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     ) -> Bool {
         let footprintMB = Double(SystemMetricsMonitor.currentPhysFootprintBytes()) / (1024.0 * 1024.0)
         SessionMarker.shared.markLaunch(currentFootprintMB: footprintMB)
-        SystemMetricsMonitor.shared.start()
+        SystemMetricsMonitor.shared.refreshNow()
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"

@@ -105,21 +105,34 @@ final class DriveImagePipeline {
 
     func diskCacheSizeBytes() -> Int64 {
         return diskQueue.sync {
-            guard let files = try? fileManager.contentsOfDirectory(
-                at: cacheDirURL,
-                includingPropertiesForKeys: [.fileSizeKey]
-            ) else {
-                return 0
-            }
-            var total: Int64 = 0
-            for url in files {
-                if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
-                   let size = vals.fileSize {
-                    total += Int64(size)
-                }
-            }
-            return total
+            computeDiskCacheSizeLocked()
         }
+    }
+
+    func diskCacheSizeBytesAsync() async -> Int64 {
+        return await withCheckedContinuation { continuation in
+            diskQueue.async { [weak self] in
+                let size = self?.computeDiskCacheSizeLocked() ?? 0
+                continuation.resume(returning: size)
+            }
+        }
+    }
+
+    private func computeDiskCacheSizeLocked() -> Int64 {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: cacheDirURL,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for url in files {
+            if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let size = vals.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
     }
 
     // MARK: - Thumbnail Loading (Grid / List)
