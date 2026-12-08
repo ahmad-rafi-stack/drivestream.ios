@@ -1,6 +1,7 @@
 import UIKit
 
 /// Single zoomable photo page (1x–4x pinch zoom + double-tap zoom/reset) inside PhotoPagerViewController (PRD §11).
+/// Uses 2-layer instant loading: cached thumbnail (0ms) -> fast =s1600 preview -> full 2048px on zoom/background.
 final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     let pageIndex: Int
     let item: DriveItem
@@ -14,8 +15,10 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     private let errorLabel = UILabel()
     private let retryButton = UIButton(type: .system)
 
-    private var loadTask: Task<Void, Never>?
-    private var loadedImage: UIImage?
+    private var previewTask: Task<Void, Never>?
+    private var fullResTask: Task<Void, Never>?
+    private var hasPreviewLoaded = false
+    private var hasFullResLoaded = false
 
     var isAtMinimumZoom: Bool {
         return scrollView.zoomScale <= 1.02
@@ -33,7 +36,8 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     }
 
     deinit {
-        loadTask?.cancel()
+        previewTask?.cancel()
+        fullResTask?.cancel()
     }
 
     override func viewDidLoad() {
@@ -43,20 +47,22 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         setupScrollView()
         setupStatusViews()
         setupGestures()
-        startLoadingImage()
+        startTwoLayerLoad()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if loadedImage == nil && loadTask == nil {
-            startLoadingImage()
+        if !hasPreviewLoaded && !hasFullResLoaded && previewTask == nil {
+            startTwoLayerLoad()
         }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        loadTask?.cancel()
-        loadTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        fullResTask?.cancel()
+        fullResTask = nil
         if scrollView.zoomScale != 1.0 {
             scrollView.setZoomScale(1.0, animated: false)
         }
@@ -138,33 +144,49 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         scrollView.addGestureRecognizer(singleTap)
     }
 
-    // MARK: - Image Loading
+    // MARK: - 2-Layer Instant Image Loading
 
-    private func startLoadingImage() {
-        loadTask?.cancel()
+    private func startTwoLayerLoad() {
+        previewTask?.cancel()
+        fullResTask?.cancel()
         errorStack.isHidden = true
 
-        if let cached = DriveImagePipeline.shared.cachedFullImage(for: item) {
-            applyLoadedImage(cached)
+        // Layer 0 (0ms): already cached full 2048px image
+        if let cachedFull = DriveImagePipeline.shared.cachedFullImage(for: item) {
+            hasPreviewLoaded = true
+            hasFullResLoaded = true
+            applyImage(cachedFull, preserveZoom: false)
             return
         }
 
-        // Show cached thumbnail immediately as low-res preview while full 2048px photo loads
+        // Layer 1 (0ms): already cached =s1600 preview
+        if let cachedPreview = DriveImagePipeline.shared.cachedPreviewImage(for: item) {
+            hasPreviewLoaded = true
+            applyImage(cachedPreview, preserveZoom: false)
+            scheduleBackgroundFullResUpgrade()
+            return
+        }
+
+        // Show grid thumbnail immediately (0ms) while =s1600 preview loads
         if let thumb = DriveImagePipeline.shared.cachedThumbnail(for: item) {
             imageView.image = thumb
             updateImageLayoutForCurrentBounds()
+        } else {
+            spinner.startAnimating()
         }
 
-        spinner.startAnimating()
         let currentItem = item
         let accId = accountId
 
-        loadTask = Task { [weak self] in
+        previewTask = Task { [weak self] in
             do {
-                let fullImage = try await DriveImagePipeline.shared.loadFullImage(for: currentItem, accountId: accId)
+                let previewImage = try await DriveImagePipeline.shared.loadPreviewImage(for: currentItem, accountId: accId)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.applyLoadedImage(fullImage)
+                    guard let self = self else { return }
+                    self.hasPreviewLoaded = true
+                    self.applyImage(previewImage, preserveZoom: self.scrollView.zoomScale > 1.02)
+                    self.scheduleBackgroundFullResUpgrade()
                 }
             } catch is CancellationError {
                 return
@@ -172,19 +194,58 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self?.spinner.stopAnimating()
-                    self?.errorLabel.text = error.localizedDescription
-                    self?.errorStack.isHidden = false
+                    if self?.imageView.image == nil {
+                        self?.errorLabel.text = error.localizedDescription
+                        self?.errorStack.isHidden = false
+                    }
                 }
             }
         }
     }
 
-    private func applyLoadedImage(_ image: UIImage) {
+    private func scheduleBackgroundFullResUpgrade(immediate: Bool = false) {
+        guard !hasFullResLoaded, fullResTask == nil else { return }
+        let currentItem = item
+        let accId = accountId
+
+        fullResTask = Task(priority: immediate ? .userInitiated : .utility) { [weak self] in
+            if !immediate {
+                // Slight delay so fast swiping doesn't waste full-res downloads on skipped pages
+                try? await Task.sleep(nanoseconds: 280_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let fullImage = try await DriveImagePipeline.shared.loadFullImage(for: currentItem, accountId: accId)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.hasFullResLoaded = true
+                    self.fullResTask = nil
+                    // Seamless swap without flicker or resetting user zoom
+                    self.applyImage(fullImage, preserveZoom: true)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.fullResTask = nil
+                }
+            }
+        }
+    }
+
+    private func applyImage(_ image: UIImage, preserveZoom: Bool) {
         spinner.stopAnimating()
         errorStack.isHidden = true
-        loadedImage = image
+
+        if preserveZoom && scrollView.zoomScale > 1.02 && imageView.image != nil {
+            // Keep exact frame, zoomScale, and contentOffset while upgrading texture sharpness
+            imageView.image = image
+            return
+        }
+
         imageView.image = image
-        scrollView.setZoomScale(1.0, animated: false)
+        if !preserveZoom {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
         updateImageLayoutForCurrentBounds()
     }
 
@@ -228,6 +289,11 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImageInScrollView()
+        if scrollView.zoomScale > 1.3 && !hasFullResLoaded {
+            fullResTask?.cancel()
+            fullResTask = nil
+            scheduleBackgroundFullResUpgrade(immediate: true)
+        }
     }
 
     // MARK: - Actions
@@ -240,6 +306,11 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         if scrollView.zoomScale > 1.05 {
             scrollView.setZoomScale(1.0, animated: true)
         } else {
+            if !hasFullResLoaded {
+                fullResTask?.cancel()
+                fullResTask = nil
+                scheduleBackgroundFullResUpgrade(immediate: true)
+            }
             let point = gesture.location(in: imageView)
             let targetScale: CGFloat = 2.5
             let width = scrollView.bounds.width / targetScale
@@ -255,6 +326,6 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func handleRetryTapped() {
-        startLoadingImage()
+        startTwoLayerLoad()
     }
 }

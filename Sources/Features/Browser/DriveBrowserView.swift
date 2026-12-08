@@ -25,11 +25,34 @@ struct DriveBrowserView: View {
                     contentBody
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 18, coordinateSpace: .local)
+                    .onEnded { value in
+                        guard viewModel.folderStack.count > 1 else { return }
+                        if value.startLocation.x < 28,
+                           value.translation.width > 65,
+                           abs(value.translation.height) < 55 {
+                            viewModel.navigateUp()
+                        }
+                    }
+            )
             .navigationTitle(viewModel.isSearching ? "Hasil Pencarian" : viewModel.currentFolder.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    accountSwitcherMenu
+                    if viewModel.folderStack.count > 1 {
+                        Button(action: {
+                            viewModel.navigateUp()
+                        }) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 18, weight: .semibold))
+                                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Kembali ke folder sebelumnya")
+                    } else {
+                        accountSwitcherMenu
+                    }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     sortMenu
@@ -186,8 +209,8 @@ struct DriveBrowserView: View {
                         Text(crumb.name)
                             .font(.caption.weight(idx == viewModel.folderStack.count - 1 ? .semibold : .regular))
                             .foregroundColor(idx == viewModel.folderStack.count - 1 ? .primary : .accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 7)
                             .background(
                                 idx == viewModel.folderStack.count - 1
                                     ? Color(UIColor.tertiarySystemFill)
@@ -207,7 +230,7 @@ struct DriveBrowserView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
         }
     }
 

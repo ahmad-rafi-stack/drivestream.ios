@@ -1,9 +1,10 @@
 import UIKit
 
-/// Full-screen horizontal UIPageViewController photo viewer (PRD §11).
+/// Full-screen horizontal UIPageViewController photo viewer (PRD §11 + M2 60fps UX polish).
 /// - Keeps at most 3 pages alive simultaneously
-/// - Prefetches ±1 page and cancels distant prefetch requests
-/// - Single-tap toggles top bar; swipe-down at 1x zoom dismisses
+/// - Prefetches ±2 pages of fast =s1600 preview and cancels distant tasks
+/// - Keeps status bar consistently hidden so safeAreaInsets never jump
+/// - Lightweight dark gradient top bar animated purely via `alpha` (0.20s, 60fps)
 final class PhotoPagerViewController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
     private let items: [DriveItem]
     private let accountId: String
@@ -11,6 +12,7 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
 
     private let pageViewController: UIPageViewController
     private let topBar = UIView()
+    private let topGradientLayer = CAGradientLayer()
     private let titleLabel = UILabel()
     private let indexLabel = UILabel()
     private var topBarVisible = true
@@ -44,8 +46,9 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
         return .allButUpsideDown
     }
 
+    /// Always keep status bar hidden in full-screen photo mode so safeAreaInsets never jump on top bar toggle.
     override var prefersStatusBarHidden: Bool {
-        return !topBarVisible
+        return true
     }
 
     override func viewDidLoad() {
@@ -62,6 +65,14 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
             updateHeader()
             updatePrefetchWindow(center: currentIndex)
         }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topGradientLayer.frame = topBar.bounds
+        CATransaction.commit()
     }
 
     // MARK: - Setup
@@ -85,14 +96,22 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
 
     private func setupTopBar() {
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        topBar.backgroundColor = .clear
         view.addSubview(topBar)
+
+        topGradientLayer.colors = [
+            UIColor.black.withAlphaComponent(0.75).cgColor,
+            UIColor.black.withAlphaComponent(0.35).cgColor,
+            UIColor.clear.cgColor
+        ]
+        topGradientLayer.locations = [0.0, 0.7, 1.0]
+        topBar.layer.insertSublayer(topGradientLayer, at: 0)
 
         let closeBtn = UIButton(type: .system)
         closeBtn.setTitle("Tutup", for: .normal)
         closeBtn.setTitleColor(.white, for: .normal)
         closeBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        closeBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        closeBtn.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         closeBtn.addTarget(self, action: #selector(handleCloseTapped), for: .touchUpInside)
 
         titleLabel.textColor = .white
@@ -100,7 +119,7 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        indexLabel.textColor = .lightGray
+        indexLabel.textColor = UIColor.white.withAlphaComponent(0.85)
         indexLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         indexLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -117,7 +136,7 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
             topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             stack.topAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
+            stack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -14),
             stack.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             stack.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -14)
         ])
@@ -142,33 +161,43 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
         indexLabel.text = "\(currentIndex + 1) / \(items.count)"
     }
 
+    /// 60fps pure alpha animation with no layoutIfNeeded() or status bar inset jumps.
     private func toggleTopBar() {
         topBarVisible.toggle()
-        UIView.animate(withDuration: 0.2) {
-            self.topBar.alpha = self.topBarVisible ? 1.0 : 0.0
+        let targetAlpha: CGFloat = topBarVisible ? 1.0 : 0.0
+        topBar.isUserInteractionEnabled = topBarVisible
+        UIView.animate(
+            withDuration: 0.20,
+            delay: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]
+        ) {
+            self.topBar.alpha = targetAlpha
         }
-        setNeedsStatusBarAppearanceUpdate()
     }
 
-    // MARK: - Prefetch ±1 & Cancellation
+    // MARK: - Prefetch ±2 Fast Previews (=s1600) & Cancellation
 
     private func updatePrefetchWindow(center: Int) {
-        let validRange = max(0, center - 1)...min(items.count - 1, center + 1)
+        let validRange = max(0, center - 2)...min(items.count - 1, center + 2)
 
-        // Cancel distant prefetches
         for (idx, task) in prefetchTasks where !validRange.contains(idx) {
             task.cancel()
             prefetchTasks.removeValue(forKey: idx)
         }
 
-        // Prefetch immediate neighbors (±1)
-        for idx in validRange where idx != center {
-            if prefetchTasks[idx] != nil { continue }
+        // Prioritize ±1 before ±2
+        let orderedOffsets = [1, -1, 2, -2]
+        for offset in orderedOffsets {
+            let idx = center + offset
+            guard validRange.contains(idx), prefetchTasks[idx] == nil else { continue }
             let item = items[idx]
-            if DriveImagePipeline.shared.cachedFullImage(for: item) != nil { continue }
+            if DriveImagePipeline.shared.cachedPreviewImage(for: item) != nil ||
+               DriveImagePipeline.shared.cachedFullImage(for: item) != nil {
+                continue
+            }
             let accId = accountId
-            prefetchTasks[idx] = Task { [weak self] in
-                _ = try? await DriveImagePipeline.shared.loadFullImage(for: item, accountId: accId)
+            prefetchTasks[idx] = Task(priority: abs(offset) == 1 ? .userInitiated : .utility) { [weak self] in
+                _ = try? await DriveImagePipeline.shared.loadPreviewImage(for: item, accountId: accId)
                 await MainActor.run {
                     self?.prefetchTasks.removeValue(forKey: idx)
                 }
@@ -249,7 +278,7 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
                 cancelAllPrefetches()
                 dismiss(animated: true)
             } else {
-                UIView.animate(withDuration: 0.22) {
+                UIView.animate(withDuration: 0.20, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
                     self.pageViewController.view.transform = .identity
                     self.view.backgroundColor = .black
                     self.topBar.alpha = self.topBarVisible ? 1.0 : 0.0

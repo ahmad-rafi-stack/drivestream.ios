@@ -1,0 +1,1204 @@
+import UIKit
+
+/// Modern YouTube-style full-screen UIKit video player (PRD §5, §6, §7, §8, §9 & M3).
+/// Uses `PlayerEngine` (`MPVEngine` + `DriveByteSource`) without ever importing `Libmpv`.
+final class VideoPlayerViewController: UIViewController {
+    private static let speedOptions: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    private var currentVideo: DriveItem
+    private let accountId: String
+    private let renderer: RendererOption
+    private var initialStartAt: Double
+    private let playlistLoader: FolderPlaylistLoader?
+
+    private var engine: MPVEngine!
+    private var currentMetalView: MetalLayerView!
+    private var hasShutDown = false
+
+    // View Hierarchy (strict sibling isolation: video -> gestureSurface -> overlays -> HUD)
+    private let videoContainerView = UIView()
+    private let gestureSurface = UIView()
+    private let leftRippleView = SeekRippleOverlayView()
+    private let rightRippleView = SeekRippleOverlayView()
+    private let speed2xPill = UILabel()
+    private let toastLabel = UILabel()
+
+    private let hudContainer = PassthroughContainerView()
+    private let topBar = UIView()
+    private let topGradientLayer = CAGradientLayer()
+    private let bottomBar = UIView()
+    private let bottomGradientLayer = CAGradientLayer()
+
+    // Top bar controls
+    private let backButton = UIButton(type: .system)
+    private let titleLabel = UILabel()
+    private let audioButton = UIButton(type: .system)
+    private let subtitleButton = UIButton(type: .system)
+    private let speedButton = UIButton(type: .system)
+    private let fillButton = UIButton(type: .system)
+    private let lockPlaceholderButton = UIButton(type: .system)
+
+    // Center controls
+    private let centerPlayButton = UIButton(type: .system)
+    private let loadingIndicator = UIActivityIndicatorView(style: .large)
+    private let statusStack = UIStackView()
+    private let statusLabel = UILabel()
+    private let retryButton = UIButton(type: .system)
+
+    // Bottom bar controls
+    private let scrubber = CustomScrubberControl()
+    private let timeLabel = UILabel()
+    private let muteButton = UIButton(type: .system)
+    private let prevButton = UIButton(type: .system)
+    private let nextButton = UIButton(type: .system)
+    private let rotateButton = UIButton(type: .system)
+
+    // Playback state
+    private var hudVisible = true
+    private var hudAutoHideWorkItem: DispatchWorkItem?
+    private var toastHideWorkItem: DispatchWorkItem?
+    private var isPaused = false
+    private var isMuted = false
+    private var isFillMode = false
+    private var playbackSpeed: Double = 1.0
+    private var currentPosition: Double = 0
+    private var currentDuration: Double = 0
+    private var isEngineLoading = true
+
+    // Gesture state (single recognizer tap counter, 2x hold, pinch/pan zoom)
+    private var singleTapWorkItem: DispatchWorkItem?
+    private var skipWindowWorkItem: DispatchWorkItem?
+    private var skipCommitWorkItem: DispatchWorkItem?
+    private var lastTapSide: TapZone?
+    private var lastTapTime: TimeInterval = 0
+    private var accumulatedSkipSeconds: Int = 0
+    private var skipBasePosition: Double = 0
+
+    private var isHolding2x = false
+    private var speedBefore2xHold: Double = 1.0
+
+    private var zoomScale: Double = 1.0
+    private var pinchStartScale: Double = 1.0
+    private var panX: Double = 0.0
+    private var panY: Double = 0.0
+    private var panStartX: Double = 0.0
+    private var panStartY: Double = 0.0
+
+    // External subtitles
+    private var autoLoadedExternalSubIds: Set<String> = []
+    private var externalSubTask: Task<Void, Never>?
+
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
+
+    private enum TapZone {
+        case left
+        case center
+        case right
+    }
+
+    init(
+        video: DriveItem,
+        accountId: String,
+        renderer: RendererOption = .gpuNext,
+        startAt: Double = 0,
+        playlistLoader: FolderPlaylistLoader? = nil
+    ) {
+        self.currentVideo = video
+        self.accountId = accountId
+        self.renderer = renderer
+        self.initialStartAt = max(0, startAt)
+        self.playlistLoader = playlistLoader
+        super.init(nibName: nil, bundle: nil)
+
+        modalPresentationStyle = .fullScreen
+        modalPresentationCapturesStatusBarAppearance = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        cancelTimersAndTasks()
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll()
+        DiagnosticLogger.shared.log(.info, category: "VideoPlayerVC", "deinit")
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        return OrientationLockManager.shared.supportedInterfaceOrientations
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        return true
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        return !hudVisible
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        setupVideoContainer()
+        setupGestureSurface()
+        setupFeedbackOverlays()
+        setupHUDOverlay()
+        setupLifecycleObservers()
+
+        let initialMetal = MetalLayerView(frame: view.bounds)
+        attachMetalView(initialMetal)
+
+        let tokenProvider = AccountDriveTokenProvider(accountId: accountId)
+        engine = MPVEngine(
+            renderer: renderer,
+            metalLayerView: initialMetal,
+            tokenProvider: tokenProvider
+        ) { [weak self] recreatedMetal in
+            self?.attachMetalView(recreatedMetal)
+        }
+
+        engine.onEvent = { [weak self] event in
+            self?.handleEngineEvent(event)
+        }
+
+        playlistLoader?.onPlaylistUpdated = { [weak self] in
+            self?.updateEpisodeNavButtons()
+            self?.autoDetectExternalSubtitlesForCurrentVideo()
+        }
+        playlistLoader?.loadRemainingPagesIfNeeded()
+
+        loadVideo(currentVideo, startAt: initialStartAt)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        UIApplication.shared.isIdleTimerDisabled = true
+        scheduleHUDAutoHide()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
+        if isBeingDismissed {
+            OrientationLockManager.shared.resetToFreeIfDismissing(self)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topGradientLayer.frame = topBar.bounds
+        bottomGradientLayer.frame = bottomBar.bounds
+        CATransaction.commit()
+        currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewDidLayoutSubviews")
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.view.layoutIfNeeded()
+            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.alongside")
+        }, completion: { [weak self] _ in
+            self?.view.layoutIfNeeded()
+            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.completion")
+        })
+    }
+
+    // MARK: - View Setup
+
+    private func setupVideoContainer() {
+        videoContainerView.translatesAutoresizingMaskIntoConstraints = false
+        videoContainerView.backgroundColor = .black
+        videoContainerView.isUserInteractionEnabled = false
+        view.addSubview(videoContainerView)
+        NSLayoutConstraint.activate([
+            videoContainerView.topAnchor.constraint(equalTo: view.topAnchor),
+            videoContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            videoContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            videoContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private func attachMetalView(_ metalView: MetalLayerView) {
+        currentMetalView?.onDrawableSizeChanged = nil
+        currentMetalView?.removeFromSuperview()
+        currentMetalView = metalView
+        metalView.translatesAutoresizingMaskIntoConstraints = false
+        metalView.onDrawableSizeChanged = { [weak self] newSize in
+            self?.engine?.notifyDrawableSizeChanged(newSize)
+        }
+        videoContainerView.addSubview(metalView)
+        NSLayoutConstraint.activate([
+            metalView.topAnchor.constraint(equalTo: videoContainerView.topAnchor),
+            metalView.bottomAnchor.constraint(equalTo: videoContainerView.bottomAnchor),
+            metalView.leadingAnchor.constraint(equalTo: videoContainerView.leadingAnchor),
+            metalView.trailingAnchor.constraint(equalTo: videoContainerView.trailingAnchor)
+        ])
+        view.layoutIfNeeded()
+        metalView.syncDrawableSize(reason: "VideoPlayerVC.attachMetalView")
+    }
+
+    private func setupGestureSurface() {
+        gestureSurface.translatesAutoresizingMaskIntoConstraints = false
+        gestureSurface.backgroundColor = .clear
+        view.addSubview(gestureSurface)
+        NSLayoutConstraint.activate([
+            gestureSurface.topAnchor.constraint(equalTo: view.topAnchor),
+            gestureSurface.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            gestureSurface.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            gestureSurface.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+
+        // 1. Single unified tap recognizer with custom multi-tap accumulator (PRD §9)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleCanvasTap(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        gestureSurface.addGestureRecognizer(tap)
+
+        // 2. Right-side 40% long-press >= 0.35s for 2x speed hold
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleRightLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 24
+        longPress.delegate = self
+        gestureSurface.addGestureRecognizer(longPress)
+
+        // 3. Pinch-to-zoom (1x - 4x)
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.delegate = self
+        gestureSurface.addGestureRecognizer(pinch)
+
+        // 4. Pan while zoomed (> 1.05x)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleZoomPan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        gestureSurface.addGestureRecognizer(pan)
+    }
+
+    private func setupFeedbackOverlays() {
+        leftRippleView.translatesAutoresizingMaskIntoConstraints = false
+        rightRippleView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(leftRippleView)
+        view.addSubview(rightRippleView)
+
+        NSLayoutConstraint.activate([
+            leftRippleView.topAnchor.constraint(equalTo: view.topAnchor),
+            leftRippleView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            leftRippleView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leftRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.38),
+
+            rightRippleView.topAnchor.constraint(equalTo: view.topAnchor),
+            rightRippleView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            rightRippleView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            rightRippleView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.38)
+        ])
+
+        speed2xPill.translatesAutoresizingMaskIntoConstraints = false
+        speed2xPill.text = "  2x ⏩  "
+        speed2xPill.textColor = .white
+        speed2xPill.font = .systemFont(ofSize: 14, weight: .bold)
+        speed2xPill.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        speed2xPill.layer.cornerRadius = 14
+        speed2xPill.clipsToBounds = true
+        speed2xPill.alpha = 0
+        speed2xPill.isUserInteractionEnabled = false
+        view.addSubview(speed2xPill)
+
+        toastLabel.translatesAutoresizingMaskIntoConstraints = false
+        toastLabel.textColor = .white
+        toastLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        toastLabel.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        toastLabel.layer.cornerRadius = 12
+        toastLabel.clipsToBounds = true
+        toastLabel.textAlignment = .center
+        toastLabel.alpha = 0
+        toastLabel.isUserInteractionEnabled = false
+        view.addSubview(toastLabel)
+
+        NSLayoutConstraint.activate([
+            speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+            speed2xPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            speed2xPill.heightAnchor.constraint(equalToConstant: 28),
+
+            toastLabel.topAnchor.constraint(equalTo: speed2xPill.bottomAnchor, constant: 10),
+            toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)
+        ])
+    }
+
+    private func setupHUDOverlay() {
+        hudContainer.translatesAutoresizingMaskIntoConstraints = false
+        hudContainer.backgroundColor = .clear
+        view.addSubview(hudContainer)
+        NSLayoutConstraint.activate([
+            hudContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            hudContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            hudContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            hudContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+
+        setupTopBar()
+        setupCenterControls()
+        setupBottomBar()
+    }
+
+    private func setupTopBar() {
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.backgroundColor = .clear
+        hudContainer.addSubview(topBar)
+
+        topGradientLayer.colors = [
+            UIColor.black.withAlphaComponent(0.78).cgColor,
+            UIColor.black.withAlphaComponent(0.32).cgColor,
+            UIColor.clear.cgColor
+        ]
+        topGradientLayer.locations = [0.0, 0.72, 1.0]
+        topBar.layer.insertSublayer(topGradientLayer, at: 0)
+
+        configureIconButton(backButton, systemName: "chevron.left", pointSize: 19, action: #selector(handleCloseTapped))
+        configureIconButton(audioButton, systemName: "speaker.wave.2", pointSize: 16, action: #selector(handleAudioTapped))
+        configureIconButton(subtitleButton, systemName: "captions.bubble", pointSize: 16, action: #selector(handleSubtitleTapped))
+        configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
+        configureIconButton(lockPlaceholderButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockPlaceholderTapped))
+
+        speedButton.setTitle("1x", for: .normal)
+        speedButton.setTitleColor(.white, for: .normal)
+        speedButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        speedButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        speedButton.addTarget(self, action: #selector(handleSpeedTapped), for: .touchUpInside)
+
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.numberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let topStack = UIStackView(arrangedSubviews: [
+            backButton,
+            titleLabel,
+            audioButton,
+            subtitleButton,
+            speedButton,
+            fillButton,
+            lockPlaceholderButton
+        ])
+        topStack.translatesAutoresizingMaskIntoConstraints = false
+        topStack.axis = .horizontal
+        topStack.spacing = 4
+        topStack.alignment = .center
+        topBar.addSubview(topStack)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: hudContainer.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor),
+
+            topStack.topAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.topAnchor, constant: 6),
+            topStack.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -14),
+            topStack.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+            topStack.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -8)
+        ])
+    }
+
+    private func setupCenterControls() {
+        centerPlayButton.translatesAutoresizingMaskIntoConstraints = false
+        centerPlayButton.tintColor = .white
+        centerPlayButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        centerPlayButton.layer.cornerRadius = 32
+        centerPlayButton.setImage(
+            UIImage(systemName: "pause.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold)),
+            for: .normal
+        )
+        centerPlayButton.addTarget(self, action: #selector(handlePlayPauseTapped), for: .touchUpInside)
+        hudContainer.addSubview(centerPlayButton)
+
+        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        loadingIndicator.color = .white
+        loadingIndicator.hidesWhenStopped = true
+        view.addSubview(loadingIndicator)
+
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        statusStack.axis = .vertical
+        statusStack.alignment = .center
+        statusStack.spacing = 8
+        statusStack.isHidden = true
+        view.addSubview(statusStack)
+
+        statusLabel.textColor = .white
+        statusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        statusLabel.textAlignment = .center
+        statusLabel.numberOfLines = 3
+        statusLabel.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        statusLabel.layer.cornerRadius = 8
+        statusLabel.clipsToBounds = true
+
+        retryButton.setTitle("  Coba lagi  ", for: .normal)
+        retryButton.setTitleColor(.white, for: .normal)
+        retryButton.backgroundColor = .systemBlue
+        retryButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        retryButton.layer.cornerRadius = 8
+        retryButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
+        retryButton.isHidden = true
+        retryButton.addTarget(self, action: #selector(handleRetryTapped), for: .touchUpInside)
+
+        statusStack.addArrangedSubview(statusLabel)
+        statusStack.addArrangedSubview(retryButton)
+
+        NSLayoutConstraint.activate([
+            centerPlayButton.centerXAnchor.constraint(equalTo: hudContainer.centerXAnchor),
+            centerPlayButton.centerYAnchor.constraint(equalTo: hudContainer.centerYAnchor),
+            centerPlayButton.widthAnchor.constraint(equalToConstant: 64),
+            centerPlayButton.heightAnchor.constraint(equalToConstant: 64),
+
+            loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            loadingIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            statusStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusStack.topAnchor.constraint(equalTo: centerPlayButton.bottomAnchor, constant: 16),
+            statusStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20)
+        ])
+    }
+
+    private func setupBottomBar() {
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.backgroundColor = .clear
+        hudContainer.addSubview(bottomBar)
+
+        bottomGradientLayer.colors = [
+            UIColor.clear.cgColor,
+            UIColor.black.withAlphaComponent(0.38).cgColor,
+            UIColor.black.withAlphaComponent(0.82).cgColor
+        ]
+        bottomGradientLayer.locations = [0.0, 0.35, 1.0]
+        bottomBar.layer.insertSublayer(bottomGradientLayer, at: 0)
+
+        scrubber.translatesAutoresizingMaskIntoConstraints = false
+        scrubber.onScrubStateChanged = { [weak self] scrubbing in
+            guard let self = self else { return }
+            self.engine?.setScrubbing(scrubbing)
+            if scrubbing {
+                self.cancelHUDAutoHide()
+            } else {
+                self.scheduleHUDAutoHide()
+            }
+        }
+        scrubber.onPreviewTimeChanged = { [weak self] previewTime in
+            guard let self = self else { return }
+            self.updateTimeLabel(position: previewTime, duration: self.currentDuration)
+        }
+        scrubber.onSeekRequested = { [weak self] target, exact in
+            self?.engine?.seek(to: target, exact: exact)
+        }
+
+        timeLabel.text = "00:00 / 00:00"
+        timeLabel.textColor = .white
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+
+        configureIconButton(muteButton, systemName: "speaker.wave.2.fill", pointSize: 16, action: #selector(handleMuteTapped))
+        configureIconButton(prevButton, systemName: "backward.end.fill", pointSize: 16, action: #selector(handlePrevEpisodeTapped))
+        configureIconButton(nextButton, systemName: "forward.end.fill", pointSize: 16, action: #selector(handleNextEpisodeTapped))
+        configureIconButton(rotateButton, systemName: "rotate.right", pointSize: 16, action: #selector(handleRotateTapped))
+
+        let bottomControlsRow = UIStackView(arrangedSubviews: [
+            timeLabel,
+            UIView(),
+            muteButton,
+            prevButton,
+            nextButton,
+            rotateButton
+        ])
+        bottomControlsRow.axis = .horizontal
+        bottomControlsRow.spacing = 6
+        bottomControlsRow.alignment = .center
+
+        let bottomStack = UIStackView(arrangedSubviews: [scrubber, bottomControlsRow])
+        bottomStack.translatesAutoresizingMaskIntoConstraints = false
+        bottomStack.axis = .vertical
+        bottomStack.spacing = 0
+        bottomBar.addSubview(bottomStack)
+
+        NSLayoutConstraint.activate([
+            bottomBar.bottomAnchor.constraint(equalTo: hudContainer.bottomAnchor),
+            bottomBar.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor),
+
+            scrubber.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+            bottomStack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 10),
+            bottomStack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -6),
+            bottomStack.leadingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            bottomStack.trailingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.trailingAnchor, constant: -12)
+        ])
+    }
+
+    private func configureIconButton(_ button: UIButton, systemName: String, pointSize: CGFloat, action: Selector) {
+        let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        button.setImage(UIImage(systemName: systemName, withConfiguration: cfg), for: .normal)
+        button.tintColor = .white
+        button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        button.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    // MARK: - Video Loading & Episode Switching
+
+    private func loadVideo(_ video: DriveItem, startAt: Double) {
+        currentVideo = video
+        titleLabel.text = SpikePlayerViewController.decodeDisplayName(video.name)
+        isEngineLoading = true
+        loadingIndicator.startAnimating()
+        updateStatusBanner(nil, showRetry: false)
+        scrubber.reset()
+        currentPosition = startAt
+        currentDuration = 0
+        updateTimeLabel(position: startAt, duration: 0)
+        resetZoom(showToast: false)
+
+        autoLoadedExternalSubIds.removeAll()
+        externalSubTask?.cancel()
+        updateEpisodeNavButtons()
+
+        let ref = MediaRef(
+            source: .drive(accountId: accountId, fileId: video.effectiveId),
+            fileName: video.name,
+            parentFolderId: playlistLoader?.folderId
+        )
+        engine.load(ref, startAt: startAt, paused: false)
+        engine.setMuted(isMuted)
+        engine.setSpeed(playbackSpeed)
+        engine.setFill(isFillMode)
+    }
+
+    private func updateEpisodeNavButtons() {
+        let hasPrev = playlistLoader?.previousVideo(before: currentVideo) != nil
+        let hasNext = playlistLoader?.nextVideo(after: currentVideo) != nil
+        prevButton.isEnabled = hasPrev
+        prevButton.alpha = hasPrev ? 1.0 : 0.35
+        nextButton.isEnabled = hasNext
+        nextButton.alpha = hasNext ? 1.0 : 0.35
+    }
+
+    // MARK: - External Subtitle Auto-Detection (PRD §8)
+
+    private func autoDetectExternalSubtitlesForCurrentVideo() {
+        guard let loader = playlistLoader else { return }
+        let matches = loader.matchingExternalSubtitles(for: currentVideo)
+        let toLoad = matches.filter { !autoLoadedExternalSubIds.contains($0.effectiveId) }
+        guard !toLoad.isEmpty else { return }
+
+        let accId = accountId
+        externalSubTask = Task { [weak self] in
+            for subItem in toLoad {
+                guard !Task.isCancelled else { return }
+                do {
+                    let localURL = try await ExternalSubtitleManager.shared.downloadSubtitleIfNeeded(
+                        accountId: accId,
+                        item: subItem
+                    )
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self = self, !self.hasShutDown else { return }
+                        self.autoLoadedExternalSubIds.insert(subItem.effectiveId)
+                        self.engine?.addSubtitle(fileURL: localURL)
+                        self.showToast("Subtitle eksternal dimuat: \(subItem.name)")
+                    }
+                } catch {
+                    DiagnosticLogger.shared.log(
+                        .warning,
+                        category: "Subtitles",
+                        "Failed auto-loading external sub '\(subItem.name)': \(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+
+    private func loadManualExternalSubtitle(_ subItem: DriveItem) {
+        showToast("Mengunduh \(subItem.name)...")
+        let accId = accountId
+        Task { [weak self] in
+            do {
+                let localURL = try await ExternalSubtitleManager.shared.downloadSubtitleIfNeeded(
+                    accountId: accId,
+                    item: subItem
+                )
+                await MainActor.run {
+                    guard let self = self, !self.hasShutDown else { return }
+                    self.autoLoadedExternalSubIds.insert(subItem.effectiveId)
+                    self.engine?.addSubtitle(fileURL: localURL)
+                    self.showToast("Subtitle aktif: \(subItem.name)")
+                }
+            } catch {
+                await MainActor.run {
+                    self?.showToast("Gagal unduh subtitle: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Engine Events & Lifecycle
+
+    private func setupLifecycleObservers() {
+        let nc = NotificationCenter.default
+        lifecycleObservers = [
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.engine?.handleWillResignActive()
+            },
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.engine?.handleDidEnterBackground()
+            },
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.engine?.handleWillEnterForeground()
+            },
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.engine?.handleDidBecomeActive()
+            }
+        ]
+    }
+
+    private func handleEngineEvent(_ event: PlayerEvent) {
+        switch event {
+        case .stateChanged(let state):
+            isEngineLoading = (state == .loading || state == .restoring)
+            updateLoadingVisibility()
+            if state == .ready {
+                updateStatusBanner(nil, showRetry: false)
+            } else if state == .failed {
+                updateStatusBanner("Pemutaran gagal", showRetry: true)
+            }
+
+        case .fileLoaded:
+            autoDetectExternalSubtitlesForCurrentVideo()
+
+        case .playbackRestart:
+            isEngineLoading = false
+            updateLoadingVisibility()
+
+        case .timeChanged(let pos, let dur):
+            currentPosition = pos
+            if dur > 0 { currentDuration = dur }
+            scrubber.update(position: pos, duration: currentDuration)
+            if !scrubber.isScrubbing && accumulatedSkipSeconds == 0 {
+                updateTimeLabel(position: pos, duration: currentDuration)
+            }
+
+        case .pauseChanged(let paused):
+            isPaused = paused
+            let iconName = paused ? "play.fill" : "pause.fill"
+            centerPlayButton.setImage(
+                UIImage(systemName: iconName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold)),
+                for: .normal
+            )
+            if paused {
+                cancelHUDAutoHide()
+            } else {
+                scheduleHUDAutoHide()
+            }
+
+        case .telemetryUpdated(let tel):
+            if tel.isBuffering || isEngineLoading {
+                loadingIndicator.startAnimating()
+            } else {
+                loadingIndicator.stopAnimating()
+            }
+
+        case .statusMessage(let msg):
+            updateStatusBanner(msg, showRetry: false)
+
+        case .error(let msg):
+            loadingIndicator.stopAnimating()
+            updateStatusBanner(msg, showRetry: true)
+
+        case .tracksChanged, .ended:
+            break
+        }
+    }
+
+    private func updateLoadingVisibility() {
+        if isEngineLoading {
+            loadingIndicator.startAnimating()
+        } else {
+            loadingIndicator.stopAnimating()
+        }
+    }
+
+    // MARK: - 60fps Canvas Gestures (PRD §9)
+
+    @objc private func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
+        let location = gesture.location(in: gestureSurface)
+        let width = max(1.0, gestureSurface.bounds.width)
+        let ratio = location.x / width
+
+        let zone: TapZone
+        if ratio < 0.35 {
+            zone = .left
+        } else if ratio > 0.65 {
+            zone = .right
+        } else {
+            zone = .center
+        }
+
+        let now = CACurrentMediaTime()
+        let delta = now - lastTapTime
+
+        // Double-tap center while zoomed (> 1.05x) resets zoom to 1x
+        if zone == .center && zoomScale > 1.05 && lastTapSide == .center && delta <= 0.32 {
+            singleTapWorkItem?.cancel()
+            singleTapWorkItem = nil
+            lastTapSide = nil
+            lastTapTime = 0
+            lightHaptic.impactOccurred()
+            resetZoom(showToast: true)
+            return
+        }
+
+        // Accumulative multi-tap skip on left/right 35% within 0.65s window
+        if (zone == .left || zone == .right) && lastTapSide == zone && delta <= 0.65 {
+            singleTapWorkItem?.cancel()
+            singleTapWorkItem = nil
+            lastTapTime = now
+
+            if accumulatedSkipSeconds == 0 {
+                skipBasePosition = currentPosition
+            }
+            accumulatedSkipSeconds += (zone == .left ? -10 : 10)
+            lightHaptic.impactOccurred()
+
+            let target = clampPosition(skipBasePosition + Double(accumulatedSkipSeconds))
+            scrubber.lockToTarget(target)
+            updateTimeLabel(position: target, duration: currentDuration)
+
+            if zone == .left {
+                leftRippleView.show(side: .left, totalSeconds: accumulatedSkipSeconds)
+            } else {
+                rightRippleView.show(side: .right, totalSeconds: accumulatedSkipSeconds)
+            }
+
+            // Coalesce rapid multi-taps into 1 smooth seek (zero seek queue lag!)
+            skipCommitWorkItem?.cancel()
+            let commitWork = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                let finalTarget = self.clampPosition(self.skipBasePosition + Double(self.accumulatedSkipSeconds))
+                self.engine?.seek(to: finalTarget, exact: true)
+            }
+            skipCommitWorkItem = commitWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: commitWork)
+
+            skipWindowWorkItem?.cancel()
+            let resetWindow = DispatchWorkItem { [weak self] in
+                self?.accumulatedSkipSeconds = 0
+                self?.lastTapSide = nil
+            }
+            skipWindowWorkItem = resetWindow
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: resetWindow)
+            return
+        }
+
+        // First tap: wait 0.25s before toggling HUD in case a second tap arrives
+        lastTapSide = zone
+        lastTapTime = now
+        singleTapWorkItem?.cancel()
+        let toggleWork = DispatchWorkItem { [weak self] in
+            self?.toggleHUD()
+        }
+        singleTapWorkItem = toggleWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: toggleWork)
+    }
+
+    @objc private func handleRightLongPress(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            isHolding2x = true
+            speedBefore2xHold = playbackSpeed
+            mediumHaptic.impactOccurred()
+            engine?.setSpeed(2.0)
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.speed2xPill.alpha = 1.0
+            }
+
+        case .ended, .cancelled, .failed:
+            guard isHolding2x else { return }
+            isHolding2x = false
+            engine?.setSpeed(speedBefore2xHold)
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseIn]) {
+                self.speed2xPill.alpha = 0.0
+            }
+
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            pinchStartScale = zoomScale
+
+        case .changed:
+            let newScale = max(1.0, min(4.0, pinchStartScale * Double(gesture.scale)))
+            zoomScale = newScale
+            if zoomScale <= 1.02 {
+                zoomScale = 1.0
+                panX = 0
+                panY = 0
+            } else {
+                clampPan()
+            }
+            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+
+        case .ended, .cancelled:
+            if zoomScale <= 1.03 {
+                resetZoom(showToast: false)
+            } else {
+                showToast(String(format: "Zoom %.1fx", zoomScale))
+            }
+
+        default:
+            break
+        }
+    }
+
+    @objc private func handleZoomPan(_ gesture: UIPanGestureRecognizer) {
+        guard zoomScale > 1.05 else { return }
+        switch gesture.state {
+        case .began:
+            panStartX = panX
+            panStartY = panY
+
+        case .changed:
+            let translation = gesture.translation(in: gestureSurface)
+            let w = max(1.0, Double(gestureSurface.bounds.width))
+            let h = max(1.0, Double(gestureSurface.bounds.height))
+            panX = panStartX + (Double(translation.x) / w) / zoomScale
+            panY = panStartY + (Double(translation.y) / h) / zoomScale
+            clampPan()
+            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+
+        default:
+            break
+        }
+    }
+
+    private func clampPan() {
+        let maxOffset = max(0.0, (zoomScale - 1.0) / (2.0 * zoomScale))
+        panX = max(-maxOffset, min(maxOffset, panX))
+        panY = max(-maxOffset, min(maxOffset, panY))
+    }
+
+    private func resetZoom(showToast: Bool) {
+        zoomScale = 1.0
+        panX = 0.0
+        panY = 0.0
+        engine?.setZoom(scale: 1.0, panX: 0.0, panY: 0.0)
+        if showToast {
+            self.showToast("Zoom 1.0x")
+        }
+    }
+
+    // MARK: - HUD Visibility (60fps Pure Alpha)
+
+    private func toggleHUD() {
+        setHUDVisible(!hudVisible)
+    }
+
+    private func setHUDVisible(_ visible: Bool) {
+        hudVisible = visible
+        hudContainer.isUserInteractionEnabled = visible
+        UIView.animate(
+            withDuration: 0.20,
+            delay: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]
+        ) {
+            self.hudContainer.alpha = visible ? 1.0 : 0.0
+        }
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        if visible {
+            scheduleHUDAutoHide()
+        } else {
+            cancelHUDAutoHide()
+        }
+    }
+
+    private func scheduleHUDAutoHide() {
+        cancelHUDAutoHide()
+        guard hudVisible, !isPaused, !scrubber.isScrubbing else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isPaused, !self.scrubber.isScrubbing else { return }
+            self.setHUDVisible(false)
+        }
+        hudAutoHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    }
+
+    private func cancelHUDAutoHide() {
+        hudAutoHideWorkItem?.cancel()
+        hudAutoHideWorkItem = nil
+    }
+
+    private func showToast(_ text: String) {
+        toastHideWorkItem?.cancel()
+        toastLabel.text = "   \(text)   "
+        UIView.animate(withDuration: 0.15, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            self.toastLabel.alpha = 1.0
+        }
+        let work = DispatchWorkItem { [weak self] in
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseIn]) {
+                self?.toastLabel.alpha = 0.0
+            }
+        }
+        toastHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+
+    private func updateStatusBanner(_ message: String?, showRetry: Bool) {
+        if let msg = message, !msg.isEmpty {
+            statusLabel.text = "  \(msg)  "
+            statusStack.isHidden = false
+            retryButton.isHidden = !showRetry
+        } else {
+            statusStack.isHidden = !showRetry
+            retryButton.isHidden = !showRetry
+        }
+    }
+
+    private func updateTimeLabel(position: Double, duration: Double) {
+        let safeDur = max(0, duration)
+        let safePos = max(0, safeDur > 0 ? min(position, safeDur) : position)
+        timeLabel.text = "\(SpikePlayerViewController.formatClock(safePos)) / \(SpikePlayerViewController.formatClock(safeDur))"
+    }
+
+    private func clampPosition(_ value: Double) -> Double {
+        if currentDuration > 0 {
+            return max(0, min(currentDuration, value))
+        }
+        return max(0, value)
+    }
+
+    private func cancelTimersAndTasks() {
+        hudAutoHideWorkItem?.cancel()
+        toastHideWorkItem?.cancel()
+        singleTapWorkItem?.cancel()
+        skipWindowWorkItem?.cancel()
+        skipCommitWorkItem?.cancel()
+        externalSubTask?.cancel()
+    }
+
+    // MARK: - Button Actions
+
+    @objc private func handleCloseTapped() {
+        guard !hasShutDown else { return }
+        hasShutDown = true
+        cancelTimersAndTasks()
+        engine?.shutdown()
+        dismiss(animated: true)
+    }
+
+    @objc private func handlePlayPauseTapped() {
+        engine?.setPaused(!isPaused)
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleMuteTapped() {
+        isMuted.toggle()
+        engine?.setMuted(isMuted)
+        let icon = isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        muteButton.setImage(
+            UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+            for: .normal
+        )
+        showToast(isMuted ? "Suara Dimatikan" : "Suara Aktif")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleFillToggleTapped() {
+        isFillMode.toggle()
+        engine?.setFill(isFillMode)
+        let icon = isFillMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        fillButton.setImage(
+            UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)),
+            for: .normal
+        )
+        showToast(isFillMode ? "Mode Fill (Penuh)" : "Mode Fit (Asli)")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleLockPlaceholderTapped() {
+        showToast("Kunci layar penuh akan diaktifkan di M4")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleRotateTapped() {
+        let currentMode = OrientationLockManager.shared.mode
+        let nextMode: OrientationMode = (currentMode == .free) ? .landscape : .free
+        OrientationLockManager.shared.applyMode(nextMode, viewController: self)
+        showToast(nextMode == .landscape ? "Kunci Landscape" : "Orientasi Bebas")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handlePrevEpisodeTapped() {
+        guard let prev = playlistLoader?.previousVideo(before: currentVideo) else { return }
+        let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: prev.effectiveId)
+        let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
+        loadVideo(prev, startAt: startAt)
+        showToast("Episode sebelumnya")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleNextEpisodeTapped() {
+        guard let next = playlistLoader?.nextVideo(after: currentVideo) else { return }
+        let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: next.effectiveId)
+        let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
+        loadVideo(next, startAt: startAt)
+        showToast("Episode berikutnya")
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleSpeedTapped() {
+        cancelHUDAutoHide()
+        let sheet = UIAlertController(title: "Kecepatan Pemutaran", message: nil, preferredStyle: .actionSheet)
+        for speed in Self.speedOptions {
+            let label = speed == 1.0 ? "1.0x (Normal)" : String(format: "%.2gx", speed)
+            let prefix = abs(playbackSpeed - speed) < 0.01 ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: prefix + label, style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                self.playbackSpeed = speed
+                self.speedButton.setTitle(String(format: "%.2gx", speed), for: .normal)
+                self.engine?.setSpeed(speed)
+                self.scheduleHUDAutoHide()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Batal", style: .cancel) { [weak self] _ in
+            self?.scheduleHUDAutoHide()
+        })
+        presentSheet(sheet, sourceView: speedButton)
+    }
+
+    @objc private func handleAudioTapped() {
+        cancelHUDAutoHide()
+        let audioTracks = (engine?.tracks() ?? []).filter { $0.kind == .audio }
+        let sheet = UIAlertController(title: "Track Audio", message: nil, preferredStyle: .actionSheet)
+
+        let noneSelected = !audioTracks.contains(where: { $0.isSelected })
+        sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
+            self?.engine?.select(nil, kind: .audio)
+            self?.scheduleHUDAutoHide()
+        })
+
+        for track in audioTracks {
+            let prefix = track.isSelected ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: prefix + track.displayTitle, style: .default) { [weak self] _ in
+                self?.engine?.select(track, kind: .audio)
+                self?.scheduleHUDAutoHide()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Batal", style: .cancel) { [weak self] _ in
+            self?.scheduleHUDAutoHide()
+        })
+        presentSheet(sheet, sourceView: audioButton)
+    }
+
+    @objc private func handleSubtitleTapped() {
+        cancelHUDAutoHide()
+        let subTracks = (engine?.tracks() ?? []).filter { $0.kind == .subtitle }
+        let folderSubs = playlistLoader?.subtitleItems ?? []
+        let sheet = UIAlertController(title: "Subtitle", message: nil, preferredStyle: .actionSheet)
+
+        let noneSelected = !subTracks.contains(where: { $0.isSelected })
+        sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
+            self?.engine?.select(nil, kind: .subtitle)
+            self?.scheduleHUDAutoHide()
+        })
+
+        for track in subTracks {
+            let prefix = track.isSelected ? "✓ " : ""
+            let tag = track.isExternal ? " [Eksternal]" : ""
+            sheet.addAction(UIAlertAction(title: prefix + track.displayTitle + tag, style: .default) { [weak self] _ in
+                self?.engine?.select(track, kind: .subtitle)
+                self?.scheduleHUDAutoHide()
+            })
+        }
+
+        // Additional external subtitle files in the same Drive folder (not yet loaded)
+        let unloadedExternal = folderSubs.filter { !autoLoadedExternalSubIds.contains($0.effectiveId) }
+        for extSub in unloadedExternal.prefix(12) {
+            sheet.addAction(UIAlertAction(title: "Muat Eksternal: \(extSub.name)", style: .default) { [weak self] _ in
+                self?.loadManualExternalSubtitle(extSub)
+                self?.scheduleHUDAutoHide()
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "Batal", style: .cancel) { [weak self] _ in
+            self?.scheduleHUDAutoHide()
+        })
+        presentSheet(sheet, sourceView: subtitleButton)
+    }
+
+    @objc private func handleRetryTapped() {
+        updateStatusBanner("Mencoba ulang...", showRetry: false)
+        engine?.retryCurrentItem()
+    }
+
+    private func presentSheet(_ sheet: UIAlertController, sourceView: UIView) {
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = sourceView
+            popover.sourceRect = sourceView.bounds
+        }
+        present(sheet, animated: true)
+    }
+}
+
+private final class PassthroughContainerView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return (hit === self) ? nil : hit
+    }
+}
+
+// MARK: - UIGestureRecognizerDelegate (Control Panel Isolation)
+
+extension VideoPlayerViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if let touchedView = touch.view {
+            if touchedView is UIControl ||
+               touchedView.isDescendant(of: topBar) ||
+               touchedView.isDescendant(of: bottomBar) ||
+               touchedView.isDescendant(of: centerPlayButton) ||
+               touchedView.isDescendant(of: statusStack) {
+                return false
+            }
+        }
+
+        // Restrict 2x long-press strictly to right 40% of screen
+        if gestureRecognizer is UILongPressGestureRecognizer {
+            let x = touch.location(in: gestureSurface).x
+            return x >= gestureSurface.bounds.width * 0.60
+        }
+
+        return true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UIPanGestureRecognizer {
+            return zoomScale > 1.05
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) ||
+           (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer) {
+            return true
+        }
+        return false
+    }
+}

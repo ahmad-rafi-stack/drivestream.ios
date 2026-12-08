@@ -43,6 +43,7 @@ final class DriveImagePipeline {
     static let memoryLimitBytes: Int = 50 * 1024 * 1024   // 50 MB
     static let diskLimitBytes: Int64 = 150 * 1024 * 1024  // 150 MB
     static let fullImageMaxPixelSize: Int = 2048
+    static let previewMaxPixelSize: Int = 1600
     static let thumbnailMaxPixelSize: Int = 360
 
     private let memoryCache = NSCache<NSString, UIImage>()
@@ -189,6 +190,77 @@ final class DriveImagePipeline {
         } catch {
             return nil
         }
+    }
+
+    // MARK: - Fast Preview Loading (=s1600, ~100-200 KB for instant Photo Viewer swiping)
+
+    func cachedPreviewImage(for item: DriveItem) -> UIImage? {
+        let key = "prev1600_\(item.cacheKey)"
+        return memoryCache.object(forKey: key as NSString)
+    }
+
+    func loadPreviewImage(for item: DriveItem, accountId: String) async throws -> UIImage {
+        if let full = cachedFullImage(for: item) {
+            return full
+        }
+
+        let key = "prev1600_\(item.cacheKey)"
+        if let mem = memoryCache.object(forKey: key as NSString) {
+            return mem
+        }
+
+        let diskURL = diskFileURL(forKey: key)
+        if fileManager.fileExists(atPath: diskURL.path),
+           let diskImg = Self.downsampleImage(at: diskURL, maxPixelSize: Self.previewMaxPixelSize) {
+            storeInMemory(diskImg, forKey: key)
+            touchFile(diskURL)
+            return diskImg
+        }
+
+        if let initialLink = item.thumbnailLink, !initialLink.isEmpty {
+            try Task.checkCancellation()
+            let highResURL = Self.previewURLString(from: initialLink, maxSize: Self.previewMaxPixelSize)
+            var data = try? await fetchThumbnailBytes(urlString: highResURL, accountId: accountId)
+            if data == nil {
+                if let refreshedLink = try? await DriveAPIClient.shared.refreshThumbnailLink(
+                    accountId: accountId,
+                    fileId: item.effectiveId
+                ), !refreshedLink.isEmpty {
+                    let refreshedHighRes = Self.previewURLString(from: refreshedLink, maxSize: Self.previewMaxPixelSize)
+                    data = try? await fetchThumbnailBytes(urlString: refreshedHighRes, accountId: accountId)
+                }
+            }
+
+            if let imageData = data, !imageData.isEmpty {
+                try Task.checkCancellation()
+                let tempURL = fileManager.temporaryDirectory.appendingPathComponent("prev_\(UUID().uuidString).tmp")
+                defer { try? fileManager.removeItem(at: tempURL) }
+                try imageData.write(to: tempURL, options: .atomic)
+                if let decoded = Self.downsampleImage(at: tempURL, maxPixelSize: Self.previewMaxPixelSize) {
+                    storeInMemory(decoded, forKey: key)
+                    saveImageDataToDisk(imageData, at: diskURL)
+                    return decoded
+                }
+            }
+        }
+
+        // Fallback to alt=media full image when thumbnailLink is unavailable
+        return try await loadFullImage(for: item, accountId: accountId)
+    }
+
+    static func previewURLString(from thumbnailLink: String, maxSize: Int = 1600) -> String {
+        if let regex = try? NSRegularExpression(pattern: "=[sw]\\d+[^&]*$", options: []) {
+            let range = NSRange(thumbnailLink.startIndex..<thumbnailLink.endIndex, in: thumbnailLink)
+            if regex.firstMatch(in: thumbnailLink, options: [], range: range) != nil {
+                return regex.stringByReplacingMatches(
+                    in: thumbnailLink,
+                    options: [],
+                    range: range,
+                    withTemplate: "=s\(maxSize)"
+                )
+            }
+        }
+        return thumbnailLink
     }
 
     // MARK: - Full Photo Loading (Photo Viewer — 2048 px ImageIO Downsampling)

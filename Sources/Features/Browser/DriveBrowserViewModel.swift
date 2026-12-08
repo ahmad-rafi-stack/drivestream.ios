@@ -441,19 +441,20 @@ final class DriveBrowserViewModel: ObservableObject {
         let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: account.accountId, fileId: item.effectiveId)
         let startAt = (savedRecord?.isWatched == true) ? 0 : (savedRecord?.position ?? 0)
 
-        let ref = MediaRef(
-            source: .drive(accountId: account.accountId, fileId: item.effectiveId),
-            fileName: item.name,
-            parentFolderId: currentFolder.id
+        let playlistLoader = FolderPlaylistLoader(
+            accountId: account.accountId,
+            folderId: currentFolder.id,
+            sortOption: sortOption,
+            initialItems: isSearching ? (preSearchSnapshot?.items ?? items) : items,
+            initialNextPageToken: isSearching ? preSearchSnapshot?.nextPageToken : nextPageToken
         )
-        let provider = AccountDriveTokenProvider(accountId: account.accountId)
-        let playerVC = SpikePlayerViewController(
-            item: ref,
+
+        let playerVC = VideoPlayerViewController(
+            video: item,
+            accountId: account.accountId,
             renderer: renderer,
             startAt: startAt,
-            securityScopedURL: nil,
-            driveTokenProvider: provider,
-            spikeTokenProvider: nil
+            playlistLoader: playlistLoader
         )
         presenter.present(playerVC, animated: true)
     }
