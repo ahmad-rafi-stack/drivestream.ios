@@ -17,6 +17,8 @@ protocol ByteStreamSource: AnyObject {
     func close()
     /// Drops non-pinned transient cache blocks (called on background / memory warning).
     func clearTransientCache()
+    /// Notifies the stream whether the app is currently backgrounded so retry/failure timers pause while suspended.
+    func setBackgrounded(_ backgrounded: Bool)
 }
 
 enum DriveTokenError: LocalizedError {

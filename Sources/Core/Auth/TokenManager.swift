@@ -205,6 +205,9 @@ actor TokenManager {
             category: "TokenManager",
             "Token refresh failed HTTP \(http.statusCode) for account=\(accountId): \(detail)"
         )
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+            throw OAuthError.networkError("HTTP \(http.statusCode): \(detail)")
+        }
         throw OAuthError.tokenExchangeFailed(detail)
     }
 

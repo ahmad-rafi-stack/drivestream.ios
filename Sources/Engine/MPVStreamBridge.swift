@@ -23,6 +23,7 @@ final class MPVStreamBridge {
     private let registryLock = NSLock()
     private var activeBoxes: [UUID: StreamCookieBox] = [:]
     private var isClosed: Bool = false
+    private var isBackgrounded: Bool = false
 
     init(streamFactory: @escaping StreamFactory) {
         self.streamFactory = streamFactory
@@ -54,6 +55,17 @@ final class MPVStreamBridge {
 
         for source in sources {
             source.clearTransientCache()
+        }
+    }
+
+    func setBackgrounded(_ backgrounded: Bool) {
+        registryLock.lock()
+        isBackgrounded = backgrounded
+        let sources = activeBoxes.values.map { $0.source }
+        registryLock.unlock()
+
+        for source in sources {
+            source.setBackgrounded(backgrounded)
         }
     }
 
@@ -102,7 +114,11 @@ final class MPVStreamBridge {
             return false
         }
         activeBoxes[box.id] = box
+        let backgrounded = isBackgrounded
         registryLock.unlock()
+        if backgrounded {
+            box.source.setBackgrounded(true)
+        }
         return true
     }
 

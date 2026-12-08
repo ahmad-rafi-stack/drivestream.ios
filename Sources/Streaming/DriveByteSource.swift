@@ -35,6 +35,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     private var isOpen = false
     private var isCancelled = false
     private var isClosed = false
+    private var isBackgrounded = false
     private var isNetworkOnline = true
     private var acknowledgeAbuse = false
     private var permanentError: String?
@@ -102,6 +103,36 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         var data: Data?
         var http: HTTPURLResponse?
         var error: Error?
+    }
+
+    /// Accumulates active foreground failure duration using monotonic `systemUptime`.
+    /// Time spent backgrounded/suspended is excluded from the 60-second failure budget.
+    private struct ActiveFailureBudget {
+        private var accumulatedSeconds: TimeInterval = 0
+        private var lastTickUptime: TimeInterval?
+
+        mutating func advance(isBackgrounded: Bool, maxStepCap: TimeInterval? = nil) -> TimeInterval {
+            let now = ProcessInfo.processInfo.systemUptime
+            if isBackgrounded {
+                lastTickUptime = nil
+                return accumulatedSeconds
+            }
+            if let prev = lastTickUptime {
+                let rawDelta = max(0, now - prev)
+                let delta = maxStepCap.map { min(rawDelta, $0) } ?? rawDelta
+                accumulatedSeconds += delta
+            }
+            lastTickUptime = now
+            return accumulatedSeconds
+        }
+
+        mutating func pause() {
+            lastTickUptime = nil
+        }
+
+        var elapsedSeconds: TimeInterval {
+            return accumulatedSeconds
+        }
     }
 
     init(
@@ -261,7 +292,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     func read(into buffer: UnsafeMutablePointer<CChar>, maxLength: Int) -> Int64 {
         guard maxLength > 0 else { return 0 }
 
-        var failureStartedAt: Date?
+        var failureBudget = ActiveFailureBudget()
         var authRetryCount = 0
         var transientRetryIndex = 0
 
@@ -375,7 +406,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                     switch handleRetryAction(
                         outcome,
                         failedToken: transfer.tokenUsed,
-                        failureStartedAt: &failureStartedAt,
+                        failureBudget: &failureBudget,
                         authRetryCount: &authRetryCount,
                         transientRetryIndex: &transientRetryIndex
                     ) {
@@ -396,12 +427,17 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 continue
             }
 
-            // 3. No active primary transfer — if offline, hold read until NWPathMonitor recovers or > 60s
+            // 3. No active primary transfer — if offline, hold read until NWPathMonitor recovers or > 60s active foreground
             if !isNetworkOnline {
-                if failureStartedAt == nil {
-                    failureStartedAt = Date()
+                if isBackgrounded {
+                    condition.unlock()
+                    guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
+                        return -1
+                    }
+                    continue
                 }
-                if Date().timeIntervalSince(failureStartedAt!) > Self.maxFailureWindowSeconds {
+                let elapsed = failureBudget.advance(isBackgrounded: false, maxStepCap: 1.5)
+                if elapsed > Self.maxFailureWindowSeconds {
                     condition.unlock()
                     setPermanentError("Koneksi jaringan terputus lebih dari 60 detik.")
                     return -1
@@ -418,7 +454,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 switch handleRetryAction(
                     .unauthorized,
                     failedToken: nil,
-                    failureStartedAt: &failureStartedAt,
+                    failureBudget: &failureBudget,
                     authRetryCount: &authRetryCount,
                     transientRetryIndex: &transientRetryIndex
                 ) {
@@ -495,6 +531,16 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             category: "DriveStream",
             "Cleared transient cache (dropped \(droppedBlocks) blocks, kept pinned head/tail)"
         )
+    }
+
+    func setBackgrounded(_ backgrounded: Bool) {
+        condition.lock()
+        let changed = (isBackgrounded != backgrounded)
+        isBackgrounded = backgrounded
+        if changed {
+            condition.broadcast()
+        }
+        condition.unlock()
     }
 
     // MARK: - URLSessionDataDelegate & Redirect Policy
@@ -860,15 +906,27 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     private func handleRetryAction(
         _ outcome: TransferOutcome,
         failedToken: String?,
-        failureStartedAt: inout Date?,
+        failureBudget: inout ActiveFailureBudget,
         authRetryCount: inout Int,
         transientRetryIndex: inout Int
     ) -> RetryDecision {
-        let now = Date()
-        if failureStartedAt == nil {
-            failureStartedAt = now
+        if isCancelledOrClosed() {
+            return .cancelled
         }
-        let elapsed = now.timeIntervalSince(failureStartedAt!)
+
+        if case .cancelled = outcome {
+            return .cancelled
+        }
+        if case .fatal(let message) = outcome {
+            return .permanentFailure(message)
+        }
+
+        // Hold only on retry/failure paths while backgrounded so suspended time never consumes the 60s budget.
+        guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
+            return .cancelled
+        }
+
+        let elapsed = failureBudget.advance(isBackgrounded: false, maxStepCap: 15.0)
         if elapsed > Self.maxFailureWindowSeconds {
             return .permanentFailure("Gagal streaming lebih dari 60 detik.")
         }
@@ -912,6 +970,8 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 condition.wait(until: deadline)
             }
             let abortedByStream = isCancelled || isClosed || sizeMismatchReloadRequired
+            let currentlyBackgrounded = isBackgrounded
+            let currentlyOnline = isNetworkOnline
             let refreshResult = waitState.result
             condition.unlock()
 
@@ -926,10 +986,50 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 return .retryNow
             case .failure(let err):
                 if Self.isCancellationError(err) {
-                    return .cancelled
+                    if isCancelledOrClosed() || !currentlyBackgrounded {
+                        return .cancelled
+                    }
                 }
                 if case DriveTokenError.invalidGrant = err {
                     return .permanentFailure("Perlu login ulang (invalid_grant).")
+                }
+                if let oauthErr = err as? OAuthError {
+                    switch oauthErr {
+                    case .invalidGrant:
+                        return .permanentFailure("Perlu login ulang (invalid_grant).")
+                    case .missingRefreshToken, .missingClientID, .invalidClientID:
+                        return .permanentFailure(oauthErr.localizedDescription)
+                    case .networkError:
+                        break // retryable transient error below
+                    default:
+                        if !currentlyBackgrounded && currentlyOnline {
+                            return .permanentFailure(oauthErr.localizedDescription)
+                        }
+                    }
+                }
+                if currentlyBackgrounded || !currentlyOnline || Self.isTransientRefreshError(err) {
+                    // Transient network/suspend interruption during token refresh: do NOT burn authRetryCount or set permanentError.
+                    authRetryCount = max(0, authRetryCount - 1)
+                    DiagnosticLogger.shared.log(
+                        .warning,
+                        category: "DriveStream",
+                        "Transient token refresh failure (bg=\(currentlyBackgrounded), online=\(currentlyOnline)): \(err.localizedDescription) -> will retry"
+                    )
+                    guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
+                        return .cancelled
+                    }
+                    if !isOnlineLocked() {
+                        emitStatus("Menunggu koneksi...")
+                        waitInterruptible(seconds: 0.5)
+                    } else {
+                        let baseDelay = Self.backoffSchedule[min(transientRetryIndex, Self.backoffSchedule.count - 1)]
+                        transientRetryIndex += 1
+                        let jitter = Double.random(in: 0.0...0.35)
+                        let delay = min(baseDelay + jitter, max(0.2, Self.maxFailureWindowSeconds - failureBudget.elapsedSeconds))
+                        emitStatus("Mencoba perbarui sesi...")
+                        waitInterruptible(seconds: delay)
+                    }
+                    return isCancelledOrClosed() ? .cancelled : .retryNow
                 }
                 return .permanentFailure(err.localizedDescription)
             }
@@ -971,18 +1071,25 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     // MARK: - Metadata Fetch
 
     private func fetchMetadataWithRetries() -> Bool {
-        var failureStartedAt: Date?
+        var failureBudget = ActiveFailureBudget()
         var authRetries = 0
         var backoffIdx = 0
 
         while !isCancelledOrClosed() {
             condition.lock()
             let online = isNetworkOnline
+            let backgrounded = isBackgrounded
             condition.unlock()
 
             if !online {
-                if failureStartedAt == nil { failureStartedAt = Date() }
-                if Date().timeIntervalSince(failureStartedAt!) > Self.maxFailureWindowSeconds {
+                if backgrounded {
+                    guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
+                        return false
+                    }
+                    continue
+                }
+                let elapsed = failureBudget.advance(isBackgrounded: false, maxStepCap: 1.5)
+                if elapsed > Self.maxFailureWindowSeconds {
                     setPermanentError("Offline > 60 detik saat mengambil metadata Drive.")
                     return false
                 }
@@ -995,7 +1102,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 let decision = handleRetryAction(
                     .unauthorized,
                     failedToken: nil,
-                    failureStartedAt: &failureStartedAt,
+                    failureBudget: &failureBudget,
                     authRetryCount: &authRetries,
                     transientRetryIndex: &backoffIdx
                 )
@@ -1063,7 +1170,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 let decision = handleRetryAction(
                     .backoffRetry("Metadata timeout"),
                     failedToken: token,
-                    failureStartedAt: &failureStartedAt,
+                    failureBudget: &failureBudget,
                     authRetryCount: &authRetries,
                     transientRetryIndex: &backoffIdx
                 )
@@ -1079,7 +1186,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 let decision = handleRetryAction(
                     .backoffRetry("Metadata error: \(err.localizedDescription)"),
                     failedToken: token,
-                    failureStartedAt: &failureStartedAt,
+                    failureBudget: &failureBudget,
                     authRetryCount: &authRetries,
                     transientRetryIndex: &backoffIdx
                 )
@@ -1132,7 +1239,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             let decision = handleRetryAction(
                 outcome,
                 failedToken: token,
-                failureStartedAt: &failureStartedAt,
+                failureBudget: &failureBudget,
                 authRetryCount: &authRetries,
                 transientRetryIndex: &backoffIdx
             )
@@ -1158,8 +1265,44 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         return isCancelled || isClosed || sizeMismatchReloadRequired
     }
 
+    private func isOnlineLocked() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return isNetworkOnline
+    }
+
+    /// Pauses retry/failure progress while app is backgrounded/suspended.
+    /// Always wakes immediately on `cancel()`, `close()`, `sizeMismatchReloadRequired`, or foreground return.
+    private func waitWhileBackgroundedIfNeeded(budget: inout ActiveFailureBudget) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard isBackgrounded else {
+            return !(isCancelled || isClosed || sizeMismatchReloadRequired)
+        }
+        budget.pause()
+        while isBackgrounded && !isCancelled && !isClosed && !sizeMismatchReloadRequired {
+            condition.wait(until: Date().addingTimeInterval(0.5))
+        }
+        budget.pause()
+        return !(isCancelled || isClosed || sizeMismatchReloadRequired)
+    }
+
     private func notifyFileSizeChanged(_ newSize: Int64) {
         onFileSizeChanged?(newSize)
+    }
+
+    private static func isTransientRefreshError(_ error: Error) -> Bool {
+        if case DriveTokenError.timedOut = error {
+            return true
+        }
+        if case OAuthError.networkError = error {
+            return true
+        }
+        if error is URLError {
+            return true
+        }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain || nsErr.domain == NSPOSIXErrorDomain
     }
 
     private static func isCancellationError(_ error: Error) -> Bool {

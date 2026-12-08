@@ -412,6 +412,7 @@ final class MPVEngine: PlayerEngine {
             self.setPropertyStringAsync(handle, "vid", "no")
             self.setPropertyStringAsync(handle, "demuxer-max-bytes", "8MiB")
             self.setPropertyStringAsync(handle, "demuxer-max-back-bytes", "4MiB")
+            self.streamBridge?.setBackgrounded(true)
             self.streamBridge?.clearTransientCaches()
 
             DiagnosticLogger.shared.log(
@@ -435,10 +436,13 @@ final class MPVEngine: PlayerEngine {
             guard let self = self, !self.isShutDown else { return }
             if self.lifecycleState == .background {
                 self.restoreFromBackgroundIfNeededOnCommandQueue()
-            } else if self.lifecycleState == .ready, let handle = self.mpvHandle {
-                // Returning from brief control center / notification shade without full backgrounding
-                self.configureAudioSession()
-                self.setPropertyFlagAsync(handle, "pause", !self.userIntentIsPlaying)
+            } else {
+                self.streamBridge?.setBackgrounded(false)
+                if self.lifecycleState == .ready, let handle = self.mpvHandle {
+                    // Returning from brief control center / notification shade without full backgrounding
+                    self.configureAudioSession()
+                    self.setPropertyFlagAsync(handle, "pause", !self.userIntentIsPlaying)
+                }
             }
         }
     }
@@ -962,6 +966,7 @@ final class MPVEngine: PlayerEngine {
         }
 
         setLifecycleStateOnCommandQueue(.restoring)
+        streamBridge?.setBackgrounded(false)
         emitStatus("Memulihkan video...")
         configureAudioSession()
 
