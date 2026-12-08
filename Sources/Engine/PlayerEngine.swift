@@ -26,17 +26,20 @@ struct MediaRef: Equatable {
     let fileName: String
     let parentFolderId: String?
     let localBookmarkData: Data?
+    let expectedFileSize: Int64?
 
     init(
         source: MediaSource,
         fileName: String,
         parentFolderId: String? = nil,
-        localBookmarkData: Data? = nil
+        localBookmarkData: Data? = nil,
+        expectedFileSize: Int64? = nil
     ) {
         self.source = source
         self.fileName = fileName
         self.parentFolderId = parentFolderId
         self.localBookmarkData = localBookmarkData
+        self.expectedFileSize = expectedFileSize
     }
 
     var mpvURLString: String {

@@ -17,6 +17,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     let fileId: String
     private let tokenProvider: DriveTokenProvider
     private let onStatusChange: ((String?) -> Void)?
+    private let onFileSizeChanged: ((Int64) -> Void)?
 
     private let condition = NSCondition()
     private let delegateQueue: OperationQueue
@@ -26,6 +27,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
 
     // Protected by `condition`
     private var fileSize: Int64 = -1
+    private var hasKnownInitialSize = false
+    private var hasVerifiedSizeFromServer = false
+    private var sizeMismatchReloadRequired = false
     private var resolvedFileName: String?
     private var currentOffset: Int64 = 0
     private var isOpen = false
@@ -88,16 +92,37 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     private var metadataTasksCount: Int = 0
     private var activeMetadataTask: URLSessionDataTask?
 
+    private final class RefreshWaitState {
+        var done = false
+        var result: Result<String, Error> = .failure(DriveTokenError.timedOut)
+    }
+
+    private final class MetadataWaitState {
+        var done = false
+        var data: Data?
+        var http: HTTPURLResponse?
+        var error: Error?
+    }
+
     init(
         accountId: String,
         fileId: String,
         tokenProvider: DriveTokenProvider,
-        onStatusChange: ((String?) -> Void)? = nil
+        knownFileSize: Int64? = nil,
+        onStatusChange: ((String?) -> Void)? = nil,
+        onFileSizeChanged: ((Int64) -> Void)? = nil
     ) {
         self.accountId = accountId
         self.fileId = fileId
         self.tokenProvider = tokenProvider
         self.onStatusChange = onStatusChange
+        self.onFileSizeChanged = onFileSizeChanged
+
+        if let known = knownFileSize, known > 0 {
+            self.fileSize = known
+            self.hasKnownInitialSize = true
+            self.pinnedTailBlockIndex = (known - 1) / Self.blockSize
+        }
 
         let queue = OperationQueue()
         queue.name = "com.rafi.drivestream.drivebytesource.\(fileId.prefix(8))"
@@ -154,48 +179,60 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             condition.unlock()
             return false
         }
-        condition.unlock()
-
-        DiagnosticLogger.shared.log(.info, category: "DriveStream", "Opening drive://\(accountId)/\(fileId)")
-        guard fetchMetadataWithRetries() else {
-            return false
-        }
-
-        condition.lock()
         isOpen = true
         currentOffset = 0
-        let total = fileSize
+        let initialSize = fileSize
         condition.unlock()
 
         DiagnosticLogger.shared.log(
             .info,
             category: "DriveStream",
-            "Opened fileId=\(fileId) name=\(resolvedFileName ?? "-") size=\(total) bytes"
+            "Opened drive://\(accountId)/\(fileId) without network (knownSize=\(initialSize >= 0 ? "\(initialSize)" : "unknown"))"
         )
         return true
     }
 
-    func size() -> Int64 {
+    func size() -> Int64? {
+        condition.lock()
+        if fileSize >= 0 {
+            let known = fileSize
+            condition.unlock()
+            return known
+        }
+        if isClosed || isCancelled || sizeMismatchReloadRequired || permanentError != nil {
+            condition.unlock()
+            return nil
+        }
+        condition.unlock()
+
+        // Lazy cancellable fallback when DriveItem.size was unavailable (e.g. Home/Jetsam/Shortcut).
+        // Because open() already returned, mpv cancel_fn and MPVStreamBridge.activeBoxes are active.
+        guard fetchMetadataWithRetries() else {
+            return nil
+        }
+
         condition.lock()
         defer { condition.unlock() }
-        return fileSize >= 0 ? fileSize : -2
+        return fileSize >= 0 ? fileSize : nil
     }
 
     func seek(to offset: Int64) -> Int64 {
         condition.lock()
         defer { condition.unlock() }
 
-        if isClosed || isCancelled {
+        if isClosed || isCancelled || sizeMismatchReloadRequired {
             return -1
         }
-        if fileSize < 0 {
-            return -2
+        if offset < 0 {
+            DiagnosticLogger.shared.log(.warning, category: "DriveStream", "Negative seek offset: \(offset)")
+            return -1
         }
-        if offset < 0 || offset > fileSize {
+        if fileSize >= 0 && offset > fileSize {
             DiagnosticLogger.shared.log(.warning, category: "DriveStream", "Seek out of range: \(offset) / \(fileSize)")
             return -1
         }
 
+        // Never block or perform network I/O in seek() (mpv calls seek(0) right after open before cancel_fn is installed).
         currentOffset = offset
 
         // Cancel primary or prefetch transfer if it no longer covers the new target block.
@@ -231,7 +268,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         while true {
             condition.lock()
 
-            if isClosed || isCancelled {
+            if isClosed || isCancelled || sizeMismatchReloadRequired {
                 condition.unlock()
                 return -1
             }
@@ -242,10 +279,44 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 return -1
             }
 
-            // EOF ONLY when currentOffset >= fileSize
-            if fileSize >= 0 && currentOffset >= fileSize {
+            // Ensure fileSize is known before computing Range end offsets.
+            if fileSize < 0 {
                 condition.unlock()
-                return 0
+                guard fetchMetadataWithRetries() else {
+                    return -1
+                }
+                continue
+            }
+
+            // EOF ONLY when currentOffset >= verified fileSize.
+            // If fileSize came from cached knownFileSize (unverified) and offset >= fileSize,
+            // verify with server first so a stale smaller cached size never produces a false EOF.
+            if currentOffset >= fileSize {
+                if hasVerifiedSizeFromServer {
+                    condition.unlock()
+                    return 0
+                }
+                let unverifiedSize = fileSize
+                condition.unlock()
+                guard fetchMetadataWithRetries() else {
+                    return -1
+                }
+                condition.lock()
+                let verifiedSize = fileSize
+                if verifiedSize != unverifiedSize {
+                    clearAllCachedBlocksLocked()
+                    sizeMismatchReloadRequired = true
+                    condition.broadcast()
+                    condition.unlock()
+                    notifyFileSizeChanged(verifiedSize)
+                    return -1
+                }
+                if currentOffset >= verifiedSize {
+                    condition.unlock()
+                    return 0
+                }
+                condition.unlock()
+                continue
             }
 
             let targetOffset = currentOffset
@@ -310,6 +381,8 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                     ) {
                     case .retryNow:
                         continue
+                    case .cancelled:
+                        return -1
                     case .permanentFailure(let reason):
                         setPermanentError(reason)
                         return -1
@@ -351,6 +424,8 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 ) {
                 case .retryNow:
                     continue
+                case .cancelled:
+                    return -1
                 case .permanentFailure(let reason):
                     setPermanentError(reason)
                     return -1
@@ -477,12 +552,45 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
                let parsed = Self.parseContentRange(contentRange),
                parsed.start == transfer.requestedStart {
+                if let total = parsed.total, total >= 0 {
+                    if fileSize >= 0 && fileSize != total {
+                        // Cached knownFileSize (or previous size) does not match server's authoritative total.
+                        // Wipe all cached blocks, abort in-flight transfers, and ask MPVEngine to reload at same position.
+                        let oldSize = fileSize
+                        fileSize = total
+                        hasVerifiedSizeFromServer = true
+                        pinnedTailBlockIndex = total > 0 ? (total - 1) / Self.blockSize : nil
+                        clearAllCachedBlocksLocked()
+                        let otherTasks = activeTransfersByTaskId.values
+                            .filter { $0.task.taskIdentifier != dataTask.taskIdentifier }
+                            .map { $0.task }
+                        activeTransfersByTaskId.removeAll()
+                        primaryTransfer = nil
+                        prefetchTransfer = nil
+                        sizeMismatchReloadRequired = true
+                        condition.broadcast()
+                        condition.unlock()
+
+                        DiagnosticLogger.shared.log(
+                            .warning,
+                            category: "DriveStream",
+                            "Content-Range total mismatch on HTTP 206 (cached=\(oldSize), actual=\(total)) -> cleared cache & requesting reload"
+                        )
+                        for task in otherTasks {
+                            task.cancel()
+                        }
+                        completionHandler(.cancel)
+                        notifyFileSizeChanged(total)
+                        return
+                    }
+                    fileSize = total
+                    hasVerifiedSizeFromServer = true
+                    pinnedTailBlockIndex = total > 0 ? (total - 1) / Self.blockSize : nil
+                } else {
+                    hasVerifiedSizeFromServer = true
+                }
                 transfer.isValid206 = true
                 transfer.responseStartOffset = parsed.start
-                if let total = parsed.total, total >= 0, fileSize != total {
-                    fileSize = total
-                    pinnedTailBlockIndex = total > 0 ? (total - 1) / Self.blockSize : nil
-                }
                 condition.unlock()
                 completionHandler(.allow)
                 return
@@ -682,24 +790,27 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         case backoffRetry(String)
         case rangeNotSatisfiable
         case networkOffline
+        case cancelled
         case fatal(String)
     }
 
     private enum RetryDecision {
         case retryNow
+        case cancelled
         case permanentFailure(String)
     }
 
     private func evaluateTransferOutcomeLocked(_ transfer: ActiveTransfer) -> TransferOutcome {
-        if isClosed || isCancelled {
-            return .fatal("Stream dibatalkan.")
+        if isClosed || isCancelled || sizeMismatchReloadRequired {
+            return .cancelled
         }
 
-        if let err = transfer.transportError as NSError? {
-            if err.domain == NSURLErrorDomain && err.code == NSURLErrorCancelled && isCancelled {
-                return .fatal("Stream dibatalkan.")
+        if let err = transfer.transportError {
+            if Self.isCancellationError(err) {
+                return (isClosed || isCancelled || sizeMismatchReloadRequired) ? .cancelled : .retryImmediate
             }
-            if !isNetworkOnline || err.code == NSURLErrorNotConnectedToInternet || err.code == NSURLErrorNetworkConnectionLost {
+            let nsErr = err as NSError
+            if !isNetworkOnline || nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorNetworkConnectionLost {
                 return .networkOffline
             }
             return .backoffRetry("Transport error: \(err.localizedDescription)")
@@ -763,6 +874,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         }
 
         switch outcome {
+        case .cancelled:
+            return .cancelled
+
         case .retryImmediate:
             return .retryNow
 
@@ -771,6 +885,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             return .retryNow
 
         case .unauthorized:
+            if isCancelledOrClosed() {
+                return .cancelled
+            }
             authRetryCount += 1
             if authRetryCount > Self.maxAuthRetries {
                 return .permanentFailure("Token ditolak (HTTP 401) setelah \(Self.maxAuthRetries)x pembaruan.")
@@ -779,16 +896,28 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             emitStatus("401: Menunggu token baru...")
             DiagnosticLogger.shared.log(.warning, category: "DriveStream", "HTTP 401 -> requesting token refresh (attempt \(authRetryCount)/\(Self.maxAuthRetries))")
 
-            let refreshSem = DispatchSemaphore(value: 0)
-            var refreshResult: Result<String, Error> = .failure(DriveTokenError.timedOut)
-            tokenProvider.refreshAccessToken(failedToken: failedToken, timeoutSeconds: remaining) { result in
-                refreshResult = result
-                refreshSem.signal()
+            let waitState = RefreshWaitState()
+            tokenProvider.refreshAccessToken(failedToken: failedToken, timeoutSeconds: remaining) { [weak self] result in
+                guard let self = self else { return }
+                self.condition.lock()
+                waitState.result = result
+                waitState.done = true
+                self.condition.broadcast()
+                self.condition.unlock()
             }
-            _ = refreshSem.wait(timeout: .now() + remaining)
 
-            if isCancelledOrClosed() {
-                return .permanentFailure("Stream dibatalkan saat menunggu token.")
+            let deadline = Date().addingTimeInterval(remaining)
+            condition.lock()
+            while !waitState.done && !isCancelled && !isClosed && !sizeMismatchReloadRequired && Date() < deadline {
+                condition.wait(until: deadline)
+            }
+            let abortedByStream = isCancelled || isClosed || sizeMismatchReloadRequired
+            let refreshResult = waitState.result
+            condition.unlock()
+
+            if abortedByStream {
+                tokenProvider.cancelPendingRefresh()
+                return .cancelled
             }
 
             switch refreshResult {
@@ -796,6 +925,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 emitStatus(nil)
                 return .retryNow
             case .failure(let err):
+                if Self.isCancellationError(err) {
+                    return .cancelled
+                }
                 if case DriveTokenError.invalidGrant = err {
                     return .permanentFailure("Perlu login ulang (invalid_grant).")
                 }
@@ -805,14 +937,17 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         case .rangeNotSatisfiable:
             DiagnosticLogger.shared.log(.warning, category: "DriveStream", "HTTP 416 -> reloading Drive metadata")
             if fetchMetadataWithRetries() {
+                condition.lock()
+                clearAllCachedBlocksLocked()
+                condition.unlock()
                 return .retryNow
             }
-            return .permanentFailure("HTTP 416 dan gagal memuat ulang metadata file.")
+            return isCancelledOrClosed() ? .cancelled : .permanentFailure("HTTP 416 dan gagal memuat ulang metadata file.")
 
         case .networkOffline:
             emitStatus("Menunggu koneksi...")
             waitInterruptible(seconds: 0.5)
-            return isCancelledOrClosed() ? .permanentFailure("Stream dibatalkan.") : .retryNow
+            return isCancelledOrClosed() ? .cancelled : .retryNow
 
         case .backoffRetry(let detail):
             let baseDelay = Self.backoffSchedule[min(transientRetryIndex, Self.backoffSchedule.count - 1)]
@@ -826,7 +961,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             )
             emitStatus("Mencoba ulang koneksi...")
             waitInterruptible(seconds: delay)
-            return isCancelledOrClosed() ? .permanentFailure("Stream dibatalkan.") : .retryNow
+            return isCancelledOrClosed() ? .cancelled : .retryNow
 
         case .fatal(let message):
             return .permanentFailure(message)
@@ -878,38 +1013,69 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             request.httpMethod = "GET"
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-            let sem = DispatchSemaphore(value: 0)
-            var respData: Data?
-            var respHTTP: HTTPURLResponse?
-            var respErr: Error?
+            let waitState = MetadataWaitState()
 
-            let task = session.dataTask(with: request) { data, response, error in
-                respData = data
-                respHTTP = response as? HTTPURLResponse
-                respErr = error
-                sem.signal()
+            let task = session.dataTask(with: request) { [weak self] data, response, error in
+                guard let self = self else { return }
+                self.condition.lock()
+                waitState.data = data
+                waitState.http = response as? HTTPURLResponse
+                waitState.error = error
+                waitState.done = true
+                self.condition.broadcast()
+                self.condition.unlock()
             }
+
             condition.lock()
+            if isCancelled || isClosed || sizeMismatchReloadRequired {
+                condition.unlock()
+                return false
+            }
             metadataTasksCount += 1
             activeMetadataTask = task
             condition.unlock()
 
             task.resume()
-            _ = sem.wait(timeout: .now() + 25.0)
 
+            let waitDeadline = Date().addingTimeInterval(25.0)
             condition.lock()
+            while !waitState.done && !isCancelled && !isClosed && !sizeMismatchReloadRequired && Date() < waitDeadline {
+                condition.wait(until: waitDeadline)
+            }
             metadataTasksCount = max(0, metadataTasksCount - 1)
             if activeMetadataTask?.taskIdentifier == task.taskIdentifier {
                 activeMetadataTask = nil
             }
+            let abortedNow = isCancelled || isClosed || sizeMismatchReloadRequired
+            let respDone = waitState.done
+            let respData = waitState.data
+            let respHTTP = waitState.http
+            let respErr = waitState.error
             condition.unlock()
 
-            if isCancelledOrClosed() {
+            if abortedNow {
                 task.cancel()
                 return false
             }
 
+            if !respDone {
+                task.cancel()
+                let decision = handleRetryAction(
+                    .backoffRetry("Metadata timeout"),
+                    failedToken: token,
+                    failureStartedAt: &failureStartedAt,
+                    authRetryCount: &authRetries,
+                    transientRetryIndex: &backoffIdx
+                )
+                if case .retryNow = decision { continue }
+                if case .permanentFailure(let msg) = decision { setPermanentError(msg) }
+                return false
+            }
+
             if let err = respErr {
+                if Self.isCancellationError(err) && isCancelledOrClosed() {
+                    return false
+                }
                 let decision = handleRetryAction(
                     .backoffRetry("Metadata error: \(err.localizedDescription)"),
                     failedToken: token,
@@ -929,7 +1095,11 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                    let parsedSize = Int64(sizeStr),
                    parsedSize >= 0 {
                     condition.lock()
+                    if fileSize >= 0 && fileSize != parsedSize {
+                        clearAllCachedBlocksLocked()
+                    }
                     fileSize = parsedSize
+                    hasVerifiedSizeFromServer = true
                     resolvedFileName = json["name"] as? String
                     pinnedTailBlockIndex = parsedSize > 0 ? (parsedSize - 1) / Self.blockSize : nil
                     condition.unlock()
@@ -976,10 +1146,34 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
 
     // MARK: - Utilities
 
+    private func clearAllCachedBlocksLocked() {
+        transientBlocks.removeAll()
+        pinnedHeadBlock = nil
+        pinnedTailBlock = nil
+    }
+
     private func isCancelledOrClosed() -> Bool {
         condition.lock()
         defer { condition.unlock() }
-        return isCancelled || isClosed
+        return isCancelled || isClosed || sizeMismatchReloadRequired
+    }
+
+    private func notifyFileSizeChanged(_ newSize: Int64) {
+        onFileSizeChanged?(newSize)
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if case DriveTokenError.cancelled = error {
+            return true
+        }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled {
+            return true
+        }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
     }
 
     private func setPermanentError(_ message: String) {
@@ -993,7 +1187,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
 
     private func waitInterruptible(seconds: TimeInterval) {
         condition.lock()
-        if !isCancelled && !isClosed {
+        if !isCancelled && !isClosed && !sizeMismatchReloadRequired {
             condition.wait(until: Date().addingTimeInterval(seconds))
         }
         condition.unlock()

@@ -9,8 +9,8 @@ protocol ByteStreamSource: AnyObject {
     func read(into buffer: UnsafeMutablePointer<CChar>, maxLength: Int) -> Int64
     /// Returns resulting offset (>= 0), or negative value on error (-1 generic, -2 unsupported).
     func seek(to offset: Int64) -> Int64
-    /// Returns total file size in bytes (>= 0), or -2 if unsupported/unknown.
-    func size() -> Int64
+    /// Returns total file size in bytes (>= 0), or `nil` if unknown/unsupported.
+    func size() -> Int64?
     /// Non-blocking interrupt to wake up blocked reads and cancel active I/O.
     func cancel()
     /// Final cleanup called when mpv closes the stream.

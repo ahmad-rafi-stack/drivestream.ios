@@ -815,7 +815,8 @@ final class VideoPlayerViewController: UIViewController {
         let ref = MediaRef(
             source: .drive(accountId: accountId, fileId: video.effectiveId),
             fileName: video.name,
-            parentFolderId: playlistLoader?.folderId ?? video.parents.first
+            parentFolderId: playlistLoader?.folderId ?? video.parents.first,
+            expectedFileSize: video.size
         )
         engine.load(ref, startAt: startAt, paused: false)
         engine.setMuted(isMuted)

@@ -37,6 +37,7 @@ final class MPVEngine: PlayerEngine {
     private var eventLoopGroup: DispatchGroup?
     private var stopEventLoopFlag: Bool = false
     private var isShutDown: Bool = false
+    private var knownFileSizesByURI: [String: Int64] = [:]
 
     // Lifecycle & recovery state (§6)
     private var lifecycleState: EngineLifecycleState = .idle
@@ -914,6 +915,15 @@ final class MPVEngine: PlayerEngine {
         savedPosition = max(0, startAt)
         userIntentIsPlaying = !paused
 
+        let uriKey = item.mpvURLString
+        stateLock.lock()
+        if let knownSize = item.expectedFileSize, knownSize > 0 {
+            knownFileSizesByURI[uriKey] = knownSize
+        } else {
+            knownFileSizesByURI.removeValue(forKey: uriKey)
+        }
+        stateLock.unlock()
+
         let isCurrentlyBackground = (lifecycleState == .background)
         if !isCurrentlyBackground {
             setLifecycleStateOnCommandQueue(.loading)
@@ -1055,7 +1065,9 @@ final class MPVEngine: PlayerEngine {
                 )
             }
 
+            self.stateLock.lock()
             self.isShutDown = true
+            self.stateLock.unlock()
             self.resizeDebounceWorkItem?.cancel()
             self.resizeDebounceWorkItem = nil
             self.resizeCropResetWorkItem?.cancel()
@@ -1256,7 +1268,7 @@ final class MPVEngine: PlayerEngine {
     private func destroyHandleOnCommandQueue() {
         precondition(!Thread.isMainThread, "mpv_terminate_destroy must NEVER be called on main thread")
 
-        streamBridge?.cancelAllActiveStreams()
+        streamBridge?.closeAndCancelAll()
 
         guard let handle = mpvHandle else {
             streamBridge = nil
@@ -1335,6 +1347,14 @@ final class MPVEngine: PlayerEngine {
     }
 
     private func makeDriveStreamSource(for uri: String) -> ByteStreamSource? {
+        // Read shared engine state under `stateLock`, then release BEFORE creating stream source or calling callbacks.
+        stateLock.lock()
+        let shutDown = isShutDown
+        let knownFileSize = knownFileSizesByURI[uri]
+        stateLock.unlock()
+
+        guard !shutDown else { return nil }
+
         // Format: drive://<accountId>/<fileId>
         guard uri.hasPrefix("drive://") else { return nil }
         let stripped = String(uri.dropFirst("drive://".count))
@@ -1351,13 +1371,46 @@ final class MPVEngine: PlayerEngine {
         return DriveByteSource(
             accountId: accountId,
             fileId: fileId,
-            tokenProvider: tokenProvider
-        ) { [weak self] statusMsg in
-            self?.commandQueue.async { [weak self] in
-                guard let self = self, !self.isShutDown else { return }
-                self.emitStatus(statusMsg)
+            tokenProvider: tokenProvider,
+            knownFileSize: knownFileSize,
+            onStatusChange: { [weak self] statusMsg in
+                self?.commandQueue.async { [weak self] in
+                    guard let self = self, !self.isShutDown else { return }
+                    self.emitStatus(statusMsg)
+                }
+            },
+            onFileSizeChanged: { [weak self] verifiedSize in
+                self?.commandQueue.async { [weak self] in
+                    guard let self = self, !self.isShutDown else { return }
+                    guard let item = self.currentItem, item.mpvURLString == uri else { return }
+                    guard item.expectedFileSize != verifiedSize else { return }
+
+                    self.stateLock.lock()
+                    if verifiedSize > 0 {
+                        self.knownFileSizesByURI[uri] = verifiedSize
+                    } else {
+                        self.knownFileSizesByURI.removeValue(forKey: uri)
+                    }
+                    self.stateLock.unlock()
+
+                    let pos = self.savedPosition
+                    let shouldPause = !self.userIntentIsPlaying
+                    DiagnosticLogger.shared.log(
+                        .warning,
+                        category: "MPVEngine",
+                        String(format: "Verified file size (%lld B) differed from cached size -> reloading %@ at %.2fs", verifiedSize, item.fileName, pos)
+                    )
+                    let updatedRef = MediaRef(
+                        source: item.source,
+                        fileName: item.fileName,
+                        parentFolderId: item.parentFolderId,
+                        localBookmarkData: item.localBookmarkData,
+                        expectedFileSize: verifiedSize > 0 ? verifiedSize : nil
+                    )
+                    self.loadOnCommandQueue(updatedRef, startAt: pos, paused: shouldPause, resetRecoveryCounter: false)
+                }
             }
-        }
+        )
     }
 
     // MARK: - Track List & Property Helpers

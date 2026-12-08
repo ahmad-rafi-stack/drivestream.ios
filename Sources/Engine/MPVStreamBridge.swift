@@ -22,6 +22,7 @@ final class MPVStreamBridge {
     private let streamFactory: StreamFactory
     private let registryLock = NSLock()
     private var activeBoxes: [UUID: StreamCookieBox] = [:]
+    private var isClosed: Bool = false
 
     init(streamFactory: @escaping StreamFactory) {
         self.streamFactory = streamFactory
@@ -66,6 +67,19 @@ final class MPVStreamBridge {
         }
     }
 
+    /// Permanently marks this bridge closed so no new `openCallback` can register,
+    /// and cancels all active streams outside `registryLock`.
+    func closeAndCancelAll() {
+        registryLock.lock()
+        isClosed = true
+        let sources = activeBoxes.values.map { $0.source }
+        registryLock.unlock()
+
+        for source in sources {
+            source.cancel()
+        }
+    }
+
     var totalActiveHTTPRequests: Int {
         registryLock.lock()
         let sources = activeBoxes.values.map { $0.source }
@@ -73,10 +87,23 @@ final class MPVStreamBridge {
         return sources.reduce(0) { $0 + $1.activeRequestCount }
     }
 
-    private func registerBox(_ box: StreamCookieBox) {
+    private func isBridgeClosed() -> Bool {
         registryLock.lock()
+        defer { registryLock.unlock() }
+        return isClosed
+    }
+
+    /// Atomically verifies `!isClosed` and registers `box` under `registryLock`.
+    /// Returns `false` if bridge is already closed (caller must cancel & close outside lock).
+    private func registerBox(_ box: StreamCookieBox) -> Bool {
+        registryLock.lock()
+        guard !isClosed else {
+            registryLock.unlock()
+            return false
+        }
         activeBoxes[box.id] = box
         registryLock.unlock()
+        return true
     }
 
     private func unregisterBox(_ id: UUID) {
@@ -95,6 +122,9 @@ final class MPVStreamBridge {
         }
 
         let bridge = Unmanaged<MPVStreamBridge>.fromOpaque(userData).takeUnretainedValue()
+        guard !bridge.isBridgeClosed() else {
+            return CInt(MPV_ERROR_LOADING_FAILED.rawValue)
+        }
         let uri = String(cString: uriPtr)
 
         guard let source = bridge.streamFactory(uri) else {
@@ -109,7 +139,12 @@ final class MPVStreamBridge {
         }
 
         let box = StreamCookieBox(uri: uri, source: source, bridge: bridge)
-        bridge.registerBox(box)
+        guard bridge.registerBox(box) else {
+            source.cancel()
+            source.close()
+            DiagnosticLogger.shared.log(.info, category: "MPVStreamBridge", "Rejected stream open on closed bridge: \(uri)")
+            return CInt(MPV_ERROR_LOADING_FAILED.rawValue)
+        }
 
         infoPtr.pointee.cookie = Unmanaged.passRetained(box).toOpaque()
         infoPtr.pointee.read_fn = MPVStreamBridge.readCallback
@@ -147,8 +182,7 @@ final class MPVStreamBridge {
             return Int64(MPV_ERROR_UNSUPPORTED.rawValue)
         }
         let box = Unmanaged<StreamCookieBox>.fromOpaque(cookie).takeUnretainedValue()
-        let result = box.source.size()
-        if result >= 0 {
+        if let result = box.source.size(), result >= 0 {
             return result
         }
         return Int64(MPV_ERROR_UNSUPPORTED.rawValue)

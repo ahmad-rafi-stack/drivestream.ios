@@ -228,9 +228,18 @@ actor TokenManager {
 /// Bridges Swift `actor TokenManager` to `DriveTokenProvider` so `DriveByteSource` can stream
 /// directly with OAuth multi-account tokens.
 final class AccountDriveTokenProvider: DriveTokenProvider {
+    private final class PendingRefresh {
+        var task: Task<Void, Never>?
+        var completion: ((Result<String, Error>) -> Void)?
+
+        init(completion: @escaping (Result<String, Error>) -> Void) {
+            self.completion = completion
+        }
+    }
+
     let accountId: String
     private let lock = NSLock()
-    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeRefreshes: [UUID: PendingRefresh] = [:]
 
     init(accountId: String) {
         self.accountId = accountId
@@ -247,47 +256,69 @@ final class AccountDriveTokenProvider: DriveTokenProvider {
     ) {
         let taskId = UUID()
         let accId = accountId
+        let entry = PendingRefresh(completion: completion)
+
+        lock.lock()
+        activeRefreshes[taskId] = entry
+        lock.unlock()
+
         let task = Task { [weak self] in
-            defer {
-                self?.removeTask(id: taskId)
-            }
             do {
                 let freshToken = try await TokenManager.shared.refreshAfterUnauthorized(
                     accountId: accId,
                     failedToken: failedToken
                 )
-                completion(.success(freshToken))
+                self?.finishRefresh(id: taskId, result: .success(freshToken))
             } catch let err as OAuthError {
                 if case .invalidGrant = err {
-                    completion(.failure(DriveTokenError.invalidGrant))
+                    self?.finishRefresh(id: taskId, result: .failure(DriveTokenError.invalidGrant))
                 } else {
-                    completion(.failure(err))
+                    self?.finishRefresh(id: taskId, result: .failure(err))
                 }
             } catch is CancellationError {
-                completion(.failure(DriveTokenError.cancelled))
+                self?.finishRefresh(id: taskId, result: .failure(DriveTokenError.cancelled))
             } catch {
-                completion(.failure(error))
+                self?.finishRefresh(id: taskId, result: .failure(error))
             }
         }
 
         lock.lock()
-        activeTasks[taskId] = task
-        lock.unlock()
+        if activeRefreshes[taskId] != nil {
+            entry.task = task
+            lock.unlock()
+        } else {
+            lock.unlock()
+            task.cancel()
+        }
     }
 
     func cancelPendingRefresh() {
         lock.lock()
-        let tasks = Array(activeTasks.values)
-        activeTasks.removeAll()
+        let entries = Array(activeRefreshes.values)
+        activeRefreshes.removeAll()
+        var completions: [(Result<String, Error>) -> Void] = []
+        for entry in entries {
+            if let cb = entry.completion {
+                entry.completion = nil
+                completions.append(cb)
+            }
+        }
         lock.unlock()
-        for t in tasks {
-            t.cancel()
+
+        for entry in entries {
+            entry.task?.cancel()
+        }
+        for cb in completions {
+            cb(.failure(DriveTokenError.cancelled))
         }
     }
 
-    private func removeTask(id: UUID) {
+    private func finishRefresh(id: UUID, result: Result<String, Error>) {
         lock.lock()
-        activeTasks.removeValue(forKey: id)
+        let entry = activeRefreshes.removeValue(forKey: id)
+        let cb = entry?.completion
+        entry?.completion = nil
         lock.unlock()
+        cb?(result)
     }
 }
