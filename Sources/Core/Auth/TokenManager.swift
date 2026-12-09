@@ -12,13 +12,17 @@ actor TokenManager {
     private static let revokeEndpoint = "https://oauth2.googleapis.com/revoke"
     private static let proactiveRefreshThreshold: TimeInterval = 180.0
 
-    private var inFlightRefreshes: [String: Task<OAuthToken, Error>] = [:]
+    private var inFlightRefreshes: [String: (id: UUID, task: Task<OAuthToken, Error>)] = [:]
+    private var deletingAccountIds: Set<String> = []
 
     private init() {}
 
     // MARK: - Public API
 
     func validAccessToken(for accountId: String, forceRefresh: Bool = false) async throws -> String {
+        guard !deletingAccountIds.contains(accountId) else {
+            throw CancellationError()
+        }
         if let account = AccountStore.shared.account(for: accountId), account.needsReauth {
             throw OAuthError.invalidGrant
         }
@@ -38,6 +42,9 @@ actor TokenManager {
     /// Called by `AccountDriveTokenProvider` when `DriveByteSource` receives HTTP 401.
     /// Avoids redundant refresh if another request already refreshed to a different valid token.
     func refreshAfterUnauthorized(accountId: String, failedToken: String?) async throws -> String {
+        guard !deletingAccountIds.contains(accountId) else {
+            throw CancellationError()
+        }
         if let account = AccountStore.shared.account(for: accountId), account.needsReauth {
             throw OAuthError.invalidGrant
         }
@@ -57,10 +64,13 @@ actor TokenManager {
         return refreshed.accessToken
     }
 
-    /// Best-effort revoke at Google + delete Keychain token + remove account from AccountStore.
+    /// Delete local account & token FIRST (preventing actor-reentrancy token resurrection),
+    /// then perform best-effort revoke at Google.
     func removeAccount(accountId: String) async {
-        inFlightRefreshes[accountId]?.cancel()
-        inFlightRefreshes.removeValue(forKey: accountId)
+        deletingAccountIds.insert(accountId)
+        defer {
+            deletingAccountIds.remove(accountId)
+        }
 
         let tokenToRevoke: String?
         if let existing = AccountStore.shared.loadToken(for: accountId) {
@@ -69,18 +79,33 @@ actor TokenManager {
             tokenToRevoke = nil
         }
 
+        inFlightRefreshes[accountId]?.task.cancel()
+        inFlightRefreshes.removeValue(forKey: accountId)
+
+        AccountStore.shared.deleteAccountLocally(accountId: accountId)
+
         if let rawToken = tokenToRevoke, !rawToken.isEmpty {
             await bestEffortRevoke(token: rawToken, accountId: accountId)
         }
 
-        AccountStore.shared.deleteAccountLocally(accountId: accountId)
+        inFlightRefreshes[accountId]?.task.cancel()
+        inFlightRefreshes.removeValue(forKey: accountId)
     }
 
     // MARK: - Single-Flight Refresh Core
 
     private func performSingleFlightRefresh(accountId: String, currentToken: OAuthToken) async throws -> OAuthToken {
-        if let existingTask = inFlightRefreshes[accountId] {
-            return try await existingTask.value
+        guard !deletingAccountIds.contains(accountId) else {
+            throw CancellationError()
+        }
+        if let existingEntry = inFlightRefreshes[accountId] {
+            let token = try await existingEntry.task.value
+            try Task.checkCancellation()
+            guard !deletingAccountIds.contains(accountId),
+                  AccountStore.shared.account(for: accountId) != nil else {
+                throw CancellationError()
+            }
+            return token
         }
 
         guard let refreshToken = currentToken.refreshToken, !refreshToken.isEmpty else {
@@ -95,6 +120,7 @@ actor TokenManager {
             "Dispatching single-flight HTTP token refresh for account=\(accountId)"
         )
 
+        let refreshId = UUID()
         let task = Task<OAuthToken, Error> {
             return try await Self.executeRefreshHTTP(
                 clientID: clientID,
@@ -104,18 +130,27 @@ actor TokenManager {
             )
         }
 
-        inFlightRefreshes[accountId] = task
+        inFlightRefreshes[accountId] = (id: refreshId, task: task)
         defer {
-            inFlightRefreshes.removeValue(forKey: accountId)
+            if inFlightRefreshes[accountId]?.id == refreshId {
+                inFlightRefreshes.removeValue(forKey: accountId)
+            }
         }
 
         do {
             let newToken = try await task.value
+            try Task.checkCancellation()
+            guard !deletingAccountIds.contains(accountId),
+                  AccountStore.shared.account(for: accountId) != nil else {
+                throw CancellationError()
+            }
             AccountStore.shared.saveToken(newToken, for: accountId)
             AccountStore.shared.markNeedsReauth(accountId: accountId, needsReauth: false)
             return newToken
         } catch let err as OAuthError {
-            if case .invalidGrant = err {
+            if case .invalidGrant = err,
+               !deletingAccountIds.contains(accountId),
+               AccountStore.shared.account(for: accountId) != nil {
                 AccountStore.shared.markNeedsReauth(accountId: accountId, needsReauth: true)
             }
             throw err
@@ -154,6 +189,7 @@ actor TokenManager {
         ])
 
         let (data, response) = try await URLSession.shared.data(for: request)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw OAuthError.networkError("Respons refresh token tidak valid")
         }

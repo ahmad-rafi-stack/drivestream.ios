@@ -15,6 +15,8 @@ final class AccountStore: ObservableObject {
     }
 
     private let lock = NSLock()
+    private var accountsBacking: [DriveAccount] = []
+    private var activeAccountIdBacking: String?
     private let fileManager = FileManager.default
     private let accountsFileURL: URL
     private let encoder: JSONEncoder
@@ -40,8 +42,8 @@ final class AccountStore: ObservableObject {
 
     var activeAccount: DriveAccount? {
         lock.lock()
-        let currentAccounts = accounts
-        let activeId = activeAccountId
+        let currentAccounts = accountsBacking
+        let activeId = activeAccountIdBacking
         lock.unlock()
         if let activeId = activeId, let match = currentAccounts.first(where: { $0.accountId == activeId }) {
             return match
@@ -52,14 +54,12 @@ final class AccountStore: ObservableObject {
     func account(for accountId: String) -> DriveAccount? {
         lock.lock()
         defer { lock.unlock() }
-        return accounts.first(where: { $0.accountId == accountId })
+        return accountsBacking.first(where: { $0.accountId == accountId })
     }
 
     func upsertAccount(_ account: DriveAccount, token: OAuthToken, makeActive: Bool = true) {
-        saveToken(token, for: account.accountId)
-
         lock.lock()
-        var updatedList = accounts
+        var updatedList = accountsBacking
         if let idx = updatedList.firstIndex(where: { $0.accountId == account.accountId }) {
             let originalAddedAt = updatedList[idx].addedAt
             updatedList[idx] = DriveAccount(
@@ -74,10 +74,13 @@ final class AccountStore: ObservableObject {
             updatedList.append(account)
         }
 
-        let nextActiveId = makeActive ? account.accountId : (activeAccountId ?? account.accountId)
+        let nextActiveId = makeActive ? account.accountId : (activeAccountIdBacking ?? account.accountId)
+        accountsBacking = updatedList
+        activeAccountIdBacking = nextActiveId
         saveMetadataLocked(accounts: updatedList, activeAccountId: nextActiveId)
         lock.unlock()
 
+        saveToken(token, for: account.accountId)
         publish(accounts: updatedList, activeAccountId: nextActiveId)
         DiagnosticLogger.shared.log(
             .info,
@@ -88,11 +91,12 @@ final class AccountStore: ObservableObject {
 
     func setActiveAccount(accountId: String) {
         lock.lock()
-        guard accounts.contains(where: { $0.accountId == accountId }) else {
+        guard accountsBacking.contains(where: { $0.accountId == accountId }) else {
             lock.unlock()
             return
         }
-        let currentList = accounts
+        activeAccountIdBacking = accountId
+        let currentList = accountsBacking
         saveMetadataLocked(accounts: currentList, activeAccountId: accountId)
         lock.unlock()
 
@@ -102,13 +106,14 @@ final class AccountStore: ObservableObject {
 
     func markNeedsReauth(accountId: String, needsReauth: Bool) {
         lock.lock()
-        var updatedList = accounts
+        var updatedList = accountsBacking
         guard let idx = updatedList.firstIndex(where: { $0.accountId == accountId }) else {
             lock.unlock()
             return
         }
         updatedList[idx].needsReauth = needsReauth
-        let currentActive = activeAccountId
+        accountsBacking = updatedList
+        let currentActive = activeAccountIdBacking
         saveMetadataLocked(accounts: updatedList, activeAccountId: currentActive)
         lock.unlock()
 
@@ -121,20 +126,22 @@ final class AccountStore: ObservableObject {
     }
 
     func deleteAccountLocally(accountId: String) {
-        _ = KeychainStore.shared.delete(account: Self.tokenKeychainAccount(for: accountId))
-
         lock.lock()
         tokenCache.removeValue(forKey: accountId)
-        var updatedList = accounts
+        var updatedList = accountsBacking
         updatedList.removeAll(where: { $0.accountId == accountId })
         let nextActive: String?
-        if activeAccountId == accountId {
+        if activeAccountIdBacking == accountId {
             nextActive = updatedList.first?.accountId
         } else {
-            nextActive = activeAccountId
+            nextActive = activeAccountIdBacking
         }
+        accountsBacking = updatedList
+        activeAccountIdBacking = nextActive
         saveMetadataLocked(accounts: updatedList, activeAccountId: nextActive)
         lock.unlock()
+
+        _ = KeychainStore.shared.delete(account: Self.tokenKeychainAccount(for: accountId))
 
         publish(accounts: updatedList, activeAccountId: nextActive)
         DiagnosticLogger.shared.log(.info, category: "AccountStore", "Deleted account \(accountId) locally (remaining=\(updatedList.count))")
@@ -144,6 +151,11 @@ final class AccountStore: ObservableObject {
 
     func saveToken(_ token: OAuthToken, for accountId: String) {
         lock.lock()
+        guard accountsBacking.contains(where: { $0.accountId == accountId }) else {
+            lock.unlock()
+            DiagnosticLogger.shared.log(.warning, category: "AccountStore", "Skipped saveToken for deleted account \(accountId)")
+            return
+        }
         tokenCache[accountId] = token
         lock.unlock()
 
@@ -191,9 +203,13 @@ final class AccountStore: ObservableObject {
         }
 
         lock.lock()
-        accounts = payload.accounts
-        activeAccountId = payload.activeAccountId ?? payload.accounts.first?.accountId
+        accountsBacking = payload.accounts
+        activeAccountIdBacking = payload.activeAccountId ?? payload.accounts.first?.accountId
+        let loadedAccounts = accountsBacking
+        let loadedActiveId = activeAccountIdBacking
         lock.unlock()
+
+        publish(accounts: loadedAccounts, activeAccountId: loadedActiveId)
 
         // Warm token cache from Keychain
         for acc in payload.accounts {

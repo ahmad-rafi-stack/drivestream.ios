@@ -21,6 +21,7 @@ final class HiddenFoldersStore: ObservableObject {
     private let fileURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private var hiddenFoldersBacking: [HiddenFolderRecord] = []
     private var hiddenIdSet: Set<String> = []
 
     private init() {
@@ -38,8 +39,9 @@ final class HiddenFoldersStore: ObservableObject {
 
         if let data = try? Data(contentsOf: fileURL),
            let decoded = try? decoder.decode([HiddenFolderRecord].self, from: data) {
-            hiddenFolders = decoded
+            hiddenFoldersBacking = decoded
             hiddenIdSet = Set(decoded.map { $0.id })
+            hiddenFolders = decoded
         }
     }
 
@@ -52,7 +54,7 @@ final class HiddenFoldersStore: ObservableObject {
 
     func hiddenFolders(for accountId: String) -> [HiddenFolderRecord] {
         lock.lock()
-        let list = hiddenFolders.filter { $0.accountId == accountId }
+        let list = hiddenFoldersBacking.filter { $0.accountId == accountId }
         lock.unlock()
         return list.sorted { $0.folderName.localizedStandardCompare($1.folderName) == .orderedAscending }
     }
@@ -70,8 +72,9 @@ final class HiddenFoldersStore: ObservableObject {
             folderName: name,
             hiddenAt: Date()
         )
-        var updated = hiddenFolders
+        var updated = hiddenFoldersBacking
         updated.append(record)
+        hiddenFoldersBacking = updated
         hiddenIdSet.insert(key)
         lock.unlock()
 
@@ -83,7 +86,8 @@ final class HiddenFoldersStore: ObservableObject {
         let key = "\(accountId)::\(folderId)"
         lock.lock()
         hiddenIdSet.remove(key)
-        let updated = hiddenFolders.filter { $0.id != key }
+        let updated = hiddenFoldersBacking.filter { $0.id != key }
+        hiddenFoldersBacking = updated
         lock.unlock()
 
         persistAndPublish(updated)
