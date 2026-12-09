@@ -35,6 +35,7 @@ final class DriveBrowserViewModel: ObservableObject {
     @Published private(set) var activeSearchQuery: String?
 
     private var nextPageToken: String?
+    private var seenPageTokens: Set<String> = []
     private var loadTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private var lastLoadedAccountId: String?
@@ -323,6 +324,7 @@ final class DriveBrowserViewModel: ObservableObject {
         clearSearchWithoutReload()
         items = []
         nextPageToken = nil
+        seenPageTokens.removeAll()
         hasMorePages = false
         errorMessage = nil
         isLoading = false
@@ -362,6 +364,7 @@ final class DriveBrowserViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         nextPageToken = nil
+        seenPageTokens.removeAll()
 
         let cacheKeyAtStart = isSearching ? nil : cacheKeyForCurrentFolder()
 
@@ -392,6 +395,13 @@ final class DriveBrowserViewModel: ObservableObject {
             hasMorePages = false
             return
         }
+        guard !seenPageTokens.contains(token) else {
+            DiagnosticLogger.shared.log(.warning, category: "Browser", "Repeated nextPageToken detected -> stopping pagination")
+            nextPageToken = nil
+            hasMorePages = false
+            return
+        }
+        seenPageTokens.insert(token)
 
         isLoadingMore = true
         let cacheKeyAtStart = isSearching ? nil : cacheKeyForCurrentFolder()
@@ -406,9 +416,15 @@ final class DriveBrowserViewModel: ObservableObject {
                 existingIds.insert(newItem.id)
                 merged.append(newItem)
             }
+            let safeNextToken: String?
+            if let returned = page.nextPageToken, !returned.isEmpty, !seenPageTokens.contains(returned) {
+                safeNextToken = returned
+            } else {
+                safeNextToken = nil
+            }
             let mergedPage = DriveListPage(
                 items: applyClientFallbackSortIfNeeded(merged),
-                nextPageToken: page.nextPageToken
+                nextPageToken: safeNextToken
             )
             if let key = cacheKeyAtStart {
                 folderCache[key] = mergedPage

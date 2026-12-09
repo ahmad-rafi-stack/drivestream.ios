@@ -1453,6 +1453,7 @@ final class VideoPlayerViewController: UIViewController {
         skipWindowWorkItem?.cancel()
         skipCommitWorkItem?.cancel()
         externalSubTask?.cancel()
+        playlistLoader?.cancel()
     }
 
     // MARK: - Button Actions

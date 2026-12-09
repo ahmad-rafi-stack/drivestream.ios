@@ -34,34 +34,61 @@ final class FolderPlaylistLoader {
         fetchRemainingTask?.cancel()
     }
 
+    func cancel() {
+        fetchRemainingTask?.cancel()
+        fetchRemainingTask = nil
+    }
+
     /// Loads folder pages in background (either initial page when launched from Home, or remaining pages from Browser).
     func loadRemainingPagesIfNeeded() {
         guard fetchRemainingTask == nil else { return }
         let needsInitialFetch = allItems.isEmpty && !folderId.isEmpty
         guard needsInitialFetch || nextPageToken != nil else { return }
 
-        fetchRemainingTask = Task { [weak self] in
-            guard let self = self else { return }
-            var currentToken = self.nextPageToken
-            var isFirst = needsInitialFetch
+        let accId = accountId
+        let fldId = folderId
+        let sort = sortOption
+        var currentToken = nextPageToken
+        var isFirst = needsInitialFetch
 
-            while (isFirst || (currentToken != nil && !currentToken!.isEmpty)), !Task.isCancelled {
+        fetchRemainingTask = Task { [weak self] in
+            var seenTokens: Set<String> = []
+            var pagesFetched = 0
+            let maxPages = 50
+
+            while (isFirst || (currentToken != nil && !currentToken!.isEmpty)),
+                  !Task.isCancelled,
+                  pagesFetched < maxPages {
+                if !isFirst, let tok = currentToken {
+                    if seenTokens.contains(tok) {
+                        DiagnosticLogger.shared.log(.warning, category: "Playlist", "Repeated nextPageToken detected -> stopping pagination")
+                        break
+                    }
+                    seenTokens.insert(tok)
+                }
+
                 do {
                     let page = try await DriveAPIClient.shared.listFolder(
-                        accountId: self.accountId,
-                        folderId: self.folderId,
-                        sort: self.sortOption,
+                        accountId: accId,
+                        folderId: fldId,
+                        sort: sort,
                         pageSize: 500,
                         pageToken: isFirst ? nil : currentToken
                     )
                     isFirst = false
-                    guard !Task.isCancelled else { return }
+                    pagesFetched += 1
+                    guard !Task.isCancelled, let self = self else { return }
                     var existingIds = Set(self.allItems.map { $0.id })
                     for item in page.items where !existingIds.contains(item.id) {
                         existingIds.insert(item.id)
                         self.allItems.append(item)
                     }
-                    currentToken = page.nextPageToken
+                    if let nextTok = page.nextPageToken, seenTokens.contains(nextTok) {
+                        DiagnosticLogger.shared.log(.warning, category: "Playlist", "Repeated nextPageToken returned -> ending pagination")
+                        currentToken = nil
+                    } else {
+                        currentToken = page.nextPageToken
+                    }
                     self.nextPageToken = currentToken
                     self.rebuildFilteredLists()
                     self.onPlaylistUpdated?()
@@ -74,7 +101,7 @@ final class FolderPlaylistLoader {
                     break
                 }
             }
-            self.fetchRemainingTask = nil
+            self?.fetchRemainingTask = nil
         }
     }
 
