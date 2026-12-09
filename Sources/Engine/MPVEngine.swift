@@ -378,8 +378,8 @@ final class MPVEngine: PlayerEngine {
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
             guard self.lifecycleState == .ready || self.lifecycleState == .loading else { return }
-            // Capture last scene frame BEFORE didEnterBackground sets vid=no
-            self.captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 2.0)
+            self.pauseThumbWorkItem?.cancel()
+            self.pauseThumbWorkItem = nil
             // Preserve userIntentIsPlaying BEFORE pausing for resignActive
             self.persistProgressIfAllowed(sync: false)
             self.setPropertyFlagAsync(handle, "pause", true)
@@ -414,6 +414,8 @@ final class MPVEngine: PlayerEngine {
 
             guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
 
+            self.pauseThumbWorkItem?.cancel()
+            self.pauseThumbWorkItem = nil
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.persistProgressIfAllowed(sync: true)
             self.setLifecycleStateOnCommandQueue(.background)
@@ -1192,7 +1194,9 @@ final class MPVEngine: PlayerEngine {
               let item = currentItem,
               lifecycleState == .ready,
               hasFileLoadedForGeneration,
-              hasPlaybackRestartForGeneration else {
+              hasPlaybackRestartForGeneration,
+              !telemetry.isBuffering,
+              streamBridge?.hasOfflineActiveStream != true else {
             return
         }
 
@@ -1304,8 +1308,12 @@ final class MPVEngine: PlayerEngine {
         guard width > 0,
               height > 0,
               strideBytes >= width * 4,
-              let dataPtr = rawDataPtr,
-              rawDataSize >= strideBytes * height else {
+              (formatName == "bgr0" || formatName == "bgra" || formatName == "rgba"),
+              let dataPtr = rawDataPtr else {
+            return nil
+        }
+        let (requiredBytes, overflow) = strideBytes.multipliedReportingOverflow(by: height)
+        guard !overflow, rawDataSize >= requiredBytes else {
             return nil
         }
 

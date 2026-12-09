@@ -99,6 +99,13 @@ final class MPVStreamBridge {
         return sources.reduce(0) { $0 + $1.activeRequestCount }
     }
 
+    var hasOfflineActiveStream: Bool {
+        registryLock.lock()
+        let sources = activeBoxes.values.map { $0.source }
+        registryLock.unlock()
+        return sources.contains { !$0.isOnline }
+    }
+
     private func isBridgeClosed() -> Bool {
         registryLock.lock()
         defer { registryLock.unlock() }

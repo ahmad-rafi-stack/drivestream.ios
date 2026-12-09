@@ -20,6 +20,8 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     private let onFileSizeChanged: ((Int64) -> Void)?
 
     private let condition = NSCondition()
+    private let onlineLock = NSLock()
+    private var _isNetworkOnline = true
     private let delegateQueue: OperationQueue
     private var session: URLSession!
     private let pathMonitor = NWPathMonitor()
@@ -36,7 +38,6 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     private var isCancelled = false
     private var isClosed = false
     private var isBackgrounded = false
-    private var isNetworkOnline = true
     private var acknowledgeAbuse = false
     private var permanentError: String?
 
@@ -174,9 +175,12 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
             let online = (path.status == .satisfied)
+            self.onlineLock.lock()
+            let changed = (self._isNetworkOnline != online)
+            self._isNetworkOnline = online
+            self.onlineLock.unlock()
+
             self.condition.lock()
-            let changed = (self.isNetworkOnline != online)
-            self.isNetworkOnline = online
             self.condition.broadcast()
             self.condition.unlock()
 
@@ -200,6 +204,12 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         condition.lock()
         defer { condition.unlock() }
         return activeTransfersByTaskId.count + metadataTasksCount
+    }
+
+    var isOnline: Bool {
+        onlineLock.lock()
+        defer { onlineLock.unlock() }
+        return _isNetworkOnline
     }
 
     // MARK: - ByteStreamSource
@@ -428,7 +438,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             }
 
             // 3. No active primary transfer — if offline, hold read until NWPathMonitor recovers or > 60s active foreground
-            if !isNetworkOnline {
+            if !isOnline {
                 if isBackgrounded {
                     condition.unlock()
                     guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
@@ -772,7 +782,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
     }
 
     private func maybeStartPrefetchLocked(nextBlock: Int64) {
-        guard fileSize > 0, !isClosed, !isCancelled, isNetworkOnline else { return }
+        guard fileSize > 0, !isClosed, !isCancelled, isOnline else { return }
         guard prefetchTransfer == nil else { return }
 
         let nextStart = nextBlock * Self.blockSize
@@ -856,7 +866,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 return (isClosed || isCancelled || sizeMismatchReloadRequired) ? .cancelled : .retryImmediate
             }
             let nsErr = err as NSError
-            if !isNetworkOnline || nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorNetworkConnectionLost {
+            if !isOnline || nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorNetworkConnectionLost {
                 return .networkOffline
             }
             return .backoffRetry("Transport error: \(err.localizedDescription)")
@@ -971,9 +981,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             }
             let abortedByStream = isCancelled || isClosed || sizeMismatchReloadRequired
             let currentlyBackgrounded = isBackgrounded
-            let currentlyOnline = isNetworkOnline
             let refreshResult = waitState.result
             condition.unlock()
+            let currentlyOnline = isOnline
 
             if abortedByStream {
                 tokenProvider.cancelPendingRefresh()
@@ -1018,7 +1028,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                     guard waitWhileBackgroundedIfNeeded(budget: &failureBudget) else {
                         return .cancelled
                     }
-                    if !isOnlineLocked() {
+                    if !isOnline {
                         emitStatus("Menunggu koneksi...")
                         waitInterruptible(seconds: 0.5)
                     } else {
@@ -1076,8 +1086,8 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         var backoffIdx = 0
 
         while !isCancelledOrClosed() {
+            let online = isOnline
             condition.lock()
-            let online = isNetworkOnline
             let backgrounded = isBackgrounded
             condition.unlock()
 
@@ -1263,12 +1273,6 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         condition.lock()
         defer { condition.unlock() }
         return isCancelled || isClosed || sizeMismatchReloadRequired
-    }
-
-    private func isOnlineLocked() -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return isNetworkOnline
     }
 
     /// Pauses retry/failure progress while app is backgrounded/suspended.

@@ -4,6 +4,7 @@ import Foundation
 /// and consumed by MPVStreamBridge without importing Libmpv in Streaming/.
 protocol ByteStreamSource: AnyObject {
     var activeRequestCount: Int { get }
+    var isOnline: Bool { get }
     func open() -> Bool
     /// Blocking read. Returns > 0 bytes read (short read allowed), 0 ONLY on EOF (offset >= size), -1 on error.
     func read(into buffer: UnsafeMutablePointer<CChar>, maxLength: Int) -> Int64
