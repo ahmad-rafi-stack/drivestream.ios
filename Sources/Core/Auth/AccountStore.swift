@@ -17,6 +17,7 @@ final class AccountStore: ObservableObject {
     private let lock = NSLock()
     private var accountsBacking: [DriveAccount] = []
     private var activeAccountIdBacking: String?
+    private var hadCorruptLoad = false
     private let fileManager = FileManager.default
     private let accountsFileURL: URL
     private let encoder: JSONEncoder
@@ -77,6 +78,7 @@ final class AccountStore: ObservableObject {
         let nextActiveId = makeActive ? account.accountId : (activeAccountIdBacking ?? account.accountId)
         accountsBacking = updatedList
         activeAccountIdBacking = nextActiveId
+        hadCorruptLoad = false
         saveMetadataLocked(accounts: updatedList, activeAccountId: nextActiveId)
         lock.unlock()
 
@@ -129,6 +131,7 @@ final class AccountStore: ObservableObject {
         lock.lock()
         tokenCache.removeValue(forKey: accountId)
         var updatedList = accountsBacking
+        let prevCount = updatedList.count
         updatedList.removeAll(where: { $0.accountId == accountId })
         let nextActive: String?
         if activeAccountIdBacking == accountId {
@@ -138,7 +141,9 @@ final class AccountStore: ObservableObject {
         }
         accountsBacking = updatedList
         activeAccountIdBacking = nextActive
-        saveMetadataLocked(accounts: updatedList, activeAccountId: nextActive)
+        if prevCount != updatedList.count && !(hadCorruptLoad && updatedList.isEmpty) {
+            saveMetadataLocked(accounts: updatedList, activeAccountId: nextActive)
+        }
         lock.unlock()
 
         _ = KeychainStore.shared.delete(account: Self.tokenKeychainAccount(for: accountId))
@@ -197,8 +202,20 @@ final class AccountStore: ObservableObject {
     // MARK: - Private Helpers
 
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: accountsFileURL),
-              let payload = try? decoder.decode(PersistedAccountsPayload.self, from: data) else {
+        guard fileManager.fileExists(atPath: accountsFileURL.path) else { return }
+        let payload: PersistedAccountsPayload
+        do {
+            let data = try Data(contentsOf: accountsFileURL)
+            payload = try decoder.decode(PersistedAccountsPayload.self, from: data)
+        } catch {
+            lock.lock()
+            hadCorruptLoad = true
+            lock.unlock()
+            JSONPersistenceGuard.backupCorruptFile(
+                at: accountsFileURL,
+                category: "AccountStore",
+                reason: error.localizedDescription
+            )
             return
         }
 

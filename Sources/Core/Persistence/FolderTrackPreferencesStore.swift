@@ -42,6 +42,7 @@ final class FolderTrackPreferencesStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var prefsByFolder: [String: FolderTrackPreferences] = [:]
+    private var hadCorruptLoad = false
 
     private init() {
         let fm = FileManager.default
@@ -56,9 +57,18 @@ final class FolderTrackPreferencesStore {
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? decoder.decode([String: FolderTrackPreferences].self, from: data) {
-            prefsByFolder = decoded
+        if fm.fileExists(atPath: fileURL.path) {
+            do {
+                let data = try Data(contentsOf: fileURL)
+                prefsByFolder = try decoder.decode([String: FolderTrackPreferences].self, from: data)
+            } catch {
+                hadCorruptLoad = true
+                JSONPersistenceGuard.backupCorruptFile(
+                    at: fileURL,
+                    category: "TrackPrefs",
+                    reason: error.localizedDescription
+                )
+            }
         }
     }
 
@@ -101,6 +111,7 @@ final class FolderTrackPreferencesStore {
         current.updatedAt = Date()
         prefsByFolder[scopedKey] = current
         prefsByFolder.removeValue(forKey: folderId)
+        hadCorruptLoad = false
         let snapshot = prefsByFolder
         lock.unlock()
 

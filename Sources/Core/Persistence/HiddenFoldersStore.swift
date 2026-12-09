@@ -23,6 +23,7 @@ final class HiddenFoldersStore: ObservableObject {
     private let decoder: JSONDecoder
     private var hiddenFoldersBacking: [HiddenFolderRecord] = []
     private var hiddenIdSet: Set<String> = []
+    private var hadCorruptLoad = false
 
     private init() {
         let fm = FileManager.default
@@ -37,11 +38,21 @@ final class HiddenFoldersStore: ObservableObject {
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? decoder.decode([HiddenFolderRecord].self, from: data) {
-            hiddenFoldersBacking = decoded
-            hiddenIdSet = Set(decoded.map { $0.id })
-            hiddenFolders = decoded
+        if fm.fileExists(atPath: fileURL.path) {
+            do {
+                let data = try Data(contentsOf: fileURL)
+                let decoded = try decoder.decode([HiddenFolderRecord].self, from: data)
+                hiddenFoldersBacking = decoded
+                hiddenIdSet = Set(decoded.map { $0.id })
+                hiddenFolders = decoded
+            } catch {
+                hadCorruptLoad = true
+                JSONPersistenceGuard.backupCorruptFile(
+                    at: fileURL,
+                    category: "HiddenFolders",
+                    reason: error.localizedDescription
+                )
+            }
         }
     }
 
@@ -76,6 +87,7 @@ final class HiddenFoldersStore: ObservableObject {
         updated.append(record)
         hiddenFoldersBacking = updated
         hiddenIdSet.insert(key)
+        hadCorruptLoad = false
         lock.unlock()
 
         persistAndPublish(updated)
@@ -85,12 +97,20 @@ final class HiddenFoldersStore: ObservableObject {
     func unhideFolder(accountId: String, folderId: String) {
         let key = "\(accountId)::\(folderId)"
         lock.lock()
-        hiddenIdSet.remove(key)
+        guard hiddenIdSet.remove(key) != nil else {
+            lock.unlock()
+            return
+        }
         let updated = hiddenFoldersBacking.filter { $0.id != key }
         hiddenFoldersBacking = updated
+        let skipEmptyOverwrite = hadCorruptLoad && updated.isEmpty
         lock.unlock()
 
-        persistAndPublish(updated)
+        if !skipEmptyOverwrite {
+            persistAndPublish(updated)
+        } else {
+            publishOnMain(updated)
+        }
         DiagnosticLogger.shared.log(.info, category: "HiddenFolders", "Unhid folder \(folderId)")
     }
 
@@ -116,6 +136,10 @@ final class HiddenFoldersStore: ObservableObject {
                 try? data.write(to: fileURL, options: .atomic)
             }
         }
+        publishOnMain(updated)
+    }
+
+    private func publishOnMain(_ updated: [HiddenFolderRecord]) {
         if Thread.isMainThread {
             hiddenFolders = updated
         } else {

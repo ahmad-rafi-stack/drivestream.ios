@@ -50,6 +50,7 @@ final class ActiveSessionStore: ObservableObject {
     private let queue = DispatchQueue(label: "com.rafi.drivestream.persistence", qos: .utility)
     private let cacheLock = NSLock()
     private var watchRecordsCache: [String: WatchRecord] = [:]
+    private var watchRecordsHadCorruptLoad = false
     private let fileManager = FileManager.default
     private let activeSessionURL: URL
     private let watchRecordsURL: URL
@@ -134,6 +135,7 @@ final class ActiveSessionStore: ObservableObject {
 
         cacheLock.lock()
         watchRecordsCache[key] = record
+        watchRecordsHadCorruptLoad = false
         let snapshotMap = watchRecordsCache
         let sortedList = sortedWatchRecordsLocked()
         cacheLock.unlock()
@@ -155,12 +157,18 @@ final class ActiveSessionStore: ObservableObject {
     func deleteWatchRecord(accountId: String, fileId: String) {
         let key = "\(accountId)::\(fileId)"
         cacheLock.lock()
-        watchRecordsCache.removeValue(forKey: key)
+        let removed = watchRecordsCache.removeValue(forKey: key)
+        guard removed != nil else {
+            cacheLock.unlock()
+            return
+        }
+        let skipEmptyOverwrite = watchRecordsHadCorruptLoad && watchRecordsCache.isEmpty
         let snapshotMap = watchRecordsCache
         let sortedList = sortedWatchRecordsLocked()
         cacheLock.unlock()
 
         publishWatchRecords(sortedList)
+        guard !skipEmptyOverwrite else { return }
 
         queue.async {
             if let data = try? self.encoder.encode(snapshotMap) {
@@ -227,13 +235,54 @@ final class ActiveSessionStore: ObservableObject {
     }
 
     private func loadActiveSessionFromDisk() -> ActivePlayerSession? {
-        guard let data = try? Data(contentsOf: activeSessionURL) else { return nil }
-        return try? decoder.decode(ActivePlayerSession.self, from: data)
+        guard fileManager.fileExists(atPath: activeSessionURL.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: activeSessionURL)
+            return try decoder.decode(ActivePlayerSession.self, from: data)
+        } catch {
+            JSONPersistenceGuard.backupCorruptFile(
+                at: activeSessionURL,
+                category: "Persistence",
+                reason: error.localizedDescription
+            )
+            return nil
+        }
     }
 
     private func loadWatchRecordsFromDisk() -> [String: WatchRecord] {
-        guard let data = try? Data(contentsOf: watchRecordsURL) else { return [:] }
-        return (try? decoder.decode([String: WatchRecord].self, from: data)) ?? [:]
+        guard fileManager.fileExists(atPath: watchRecordsURL.path) else { return [:] }
+        do {
+            let data = try Data(contentsOf: watchRecordsURL)
+            let lossyMap = try decoder.decode([String: LossyDecodable<WatchRecord>].self, from: data)
+            var valid: [String: WatchRecord] = [:]
+            var skippedCount = 0
+            for (key, wrapped) in lossyMap {
+                if let record = wrapped.value {
+                    valid[key] = record
+                } else {
+                    skippedCount += 1
+                }
+            }
+            if skippedCount > 0 {
+                JSONPersistenceGuard.backupCorruptFile(
+                    at: watchRecordsURL,
+                    category: "Persistence",
+                    reason: "Skipped \(skippedCount) corrupt watch record entry(ies); preserved \(valid.count) valid"
+                )
+                if valid.isEmpty {
+                    watchRecordsHadCorruptLoad = true
+                }
+            }
+            return valid
+        } catch {
+            watchRecordsHadCorruptLoad = true
+            JSONPersistenceGuard.backupCorruptFile(
+                at: watchRecordsURL,
+                category: "Persistence",
+                reason: error.localizedDescription
+            )
+            return [:]
+        }
     }
 
     private func sortedWatchRecordsLocked() -> [WatchRecord] {
