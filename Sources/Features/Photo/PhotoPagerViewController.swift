@@ -42,6 +42,11 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
         cancelAllPrefetches()
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        cancelAllPrefetches()
+    }
+
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         return .allButUpsideDown
     }

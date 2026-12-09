@@ -193,6 +193,7 @@ final class VideoPlayerViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        DriveImagePipeline.shared.clearMemoryCache(reason: "videoPlayerOpen")
 
         setupVideoContainer()
         setupGestureSurface()

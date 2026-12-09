@@ -24,6 +24,22 @@ final class ContinueThumbCache: ObservableObject {
             ?? fileManager.temporaryDirectory
         thumbsDirURL = caches.appendingPathComponent("ContinueThumbs", isDirectory: true)
         try? fileManager.createDirectory(at: thumbsDirURL, withIntermediateDirectories: true)
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.memoryCache.removeAllObjects()
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.memoryCache.removeAllObjects()
+        }
     }
 
     private static func accountPrefix(for accountId: String) -> String {

@@ -19,6 +19,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     private var fullResTask: Task<Void, Never>?
     private var hasPreviewLoaded = false
     private var hasFullResLoaded = false
+    private var isFullResImmediate = false
 
     var isAtMinimumZoom: Bool {
         return scrollView.zoomScale <= 1.02
@@ -63,6 +64,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         previewTask = nil
         fullResTask?.cancel()
         fullResTask = nil
+        isFullResImmediate = false
         if scrollView.zoomScale != 1.0 {
             scrollView.setZoomScale(1.0, animated: false)
         }
@@ -149,6 +151,8 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
     private func startTwoLayerLoad() {
         previewTask?.cancel()
         fullResTask?.cancel()
+        fullResTask = nil
+        isFullResImmediate = false
         errorStack.isHidden = true
 
         // Layer 0 (0ms): already cached full 2048px image
@@ -205,6 +209,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
 
     private func scheduleBackgroundFullResUpgrade(immediate: Bool = false) {
         guard !hasFullResLoaded, fullResTask == nil else { return }
+        isFullResImmediate = immediate
         let currentItem = item
         let accId = accountId
 
@@ -221,12 +226,14 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
                     guard let self = self else { return }
                     self.hasFullResLoaded = true
                     self.fullResTask = nil
+                    self.isFullResImmediate = false
                     // Seamless swap without flicker or resetting user zoom
                     self.applyImage(fullImage, preserveZoom: true)
                 }
             } catch {
                 await MainActor.run {
                     self?.fullResTask = nil
+                    self?.isFullResImmediate = false
                 }
             }
         }
@@ -289,7 +296,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImageInScrollView()
-        if scrollView.zoomScale > 1.3 && !hasFullResLoaded {
+        if scrollView.zoomScale > 1.3 && !hasFullResLoaded && !isFullResImmediate {
             fullResTask?.cancel()
             fullResTask = nil
             scheduleBackgroundFullResUpgrade(immediate: true)

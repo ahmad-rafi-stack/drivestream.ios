@@ -223,11 +223,22 @@ final class DriveImagePipeline {
         }
 
         let diskURL = diskFileURL(accountId: accountId, forKey: key)
-        if fileManager.fileExists(atPath: diskURL.path),
-           let diskImg = Self.downsampleImage(at: diskURL, maxPixelSize: Self.previewMaxPixelSize) {
-            storeInMemory(diskImg, forKey: key)
-            touchFile(diskURL)
-            return diskImg
+        if fileManager.fileExists(atPath: diskURL.path) {
+            await decodeSemaphore.acquire()
+            let diskImg: UIImage?
+            do {
+                try Task.checkCancellation()
+                diskImg = Self.downsampleImage(at: diskURL, maxPixelSize: Self.previewMaxPixelSize)
+                await decodeSemaphore.release()
+            } catch {
+                await decodeSemaphore.release()
+                throw error
+            }
+            if let diskImg = diskImg {
+                storeInMemory(diskImg, forKey: key)
+                touchFile(diskURL)
+                return diskImg
+            }
         }
 
         if let initialLink = item.thumbnailLink, !initialLink.isEmpty {
@@ -249,7 +260,18 @@ final class DriveImagePipeline {
                 let tempURL = fileManager.temporaryDirectory.appendingPathComponent("prev_\(UUID().uuidString).tmp")
                 defer { try? fileManager.removeItem(at: tempURL) }
                 try imageData.write(to: tempURL, options: .atomic)
-                if let decoded = Self.downsampleImage(at: tempURL, maxPixelSize: Self.previewMaxPixelSize) {
+                await decodeSemaphore.acquire()
+                let decoded: UIImage?
+                do {
+                    try Task.checkCancellation()
+                    decoded = Self.downsampleImage(at: tempURL, maxPixelSize: Self.previewMaxPixelSize)
+                    await decodeSemaphore.release()
+                } catch {
+                    await decodeSemaphore.release()
+                    throw error
+                }
+                if let decoded = decoded {
+                    try Task.checkCancellation()
                     storeInMemory(decoded, forKey: key)
                     saveImageDataToDisk(imageData, at: diskURL)
                     return decoded
@@ -329,10 +351,13 @@ final class DriveImagePipeline {
             throw DriveAPIError.decodingFailed("Gagal mendecode gambar.")
         }
 
+        try Task.checkCancellation()
         storeInMemory(finalImage, forKey: key)
+        let previewKey = Self.scopedKey(prefix: "prev1600", accountId: accountId, item: item)
+        memoryCache.removeObject(forKey: previewKey as NSString)
 
         // Persist downsampled JPEG to disk cache (keeps disk cache compact & fast on revisit)
-        if let jpegData = finalImage.jpegData(compressionQuality: 0.88) {
+        if !Task.isCancelled, let jpegData = finalImage.jpegData(compressionQuality: 0.88) {
             saveImageDataToDisk(jpegData, at: diskURL)
         }
 
