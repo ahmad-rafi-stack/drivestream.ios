@@ -18,9 +18,10 @@ final class DiagnosticLogger {
 
     private let queue = DispatchQueue(label: "com.rafi.drivestream.logger", qos: .utility)
     private let fileManager = FileManager.default
-    private let maxFileSizeBytes: UInt64 = 512 * 1024 // 512 KiB per file
-    private let maxBackupFiles: Int = 2               // active + 2 rotated = 3 files max
+    private let maxFileSizeBytes: UInt64 = 128 * 1024 // 128 KiB per file
+    private let maxBackupFiles: Int = 1               // active + 1 rotated = 2 files max (256 KiB cap)
     private let maxRecentLines: Int = 150
+    private let maxExportLines: Int = 1500
 
     private let logsDirectoryURL: URL
     private let activeLogURL: URL
@@ -85,6 +86,7 @@ final class DiagnosticLogger {
     }
 
     func log(_ level: DiagnosticLogLevel, category: String, _ message: String) {
+        guard level != .debug else { return }
         let sanitized = Self.redact(message)
         let timestamp = timestampFormatter.string(from: Date())
         let singleLine = sanitized.replacingOccurrences(of: "\r\n", with: " ")
@@ -152,22 +154,33 @@ final class DiagnosticLogger {
             }
 
             let files = allLogFilesOrderedOldestFirstLocked()
-            if files.isEmpty {
+            var collectedLines: [String] = []
+            for url in files {
+                if let content = try? String(contentsOf: url, encoding: .utf8) {
+                    let lines = content.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                    collectedLines.append(contentsOf: lines)
+                }
+            }
+
+            if collectedLines.isEmpty {
                 if let emptyData = "(No log entries recorded yet.)\n".data(using: .utf8) {
                     output.append(emptyData)
                 }
             } else {
-                for url in files {
-                    let section = "--- File: \(url.lastPathComponent) ---\n"
-                    if let sectionData = section.data(using: .utf8) {
-                        output.append(sectionData)
+                let tailLines: ArraySlice<String>
+                if collectedLines.count > maxExportLines {
+                    let skipped = collectedLines.count - maxExportLines
+                    let note = "... (\(skipped) older log line(s) omitted; showing latest \(maxExportLines) lines) ...\n\n"
+                    if let noteData = note.data(using: .utf8) {
+                        output.append(noteData)
                     }
-                    if let content = try? Data(contentsOf: url) {
-                        output.append(content)
-                    }
-                    if let newline = "\n".data(using: .utf8) {
-                        output.append(newline)
-                    }
+                    tailLines = collectedLines.suffix(maxExportLines)
+                } else {
+                    tailLines = collectedLines[...]
+                }
+                let joined = tailLines.joined(separator: "\n") + "\n"
+                if let bodyData = joined.data(using: .utf8) {
+                    output.append(bodyData)
                 }
             }
 

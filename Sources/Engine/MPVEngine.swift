@@ -573,7 +573,7 @@ final class MPVEngine: PlayerEngine {
             return
         }
 
-        _ = mpv_request_log_messages(handle, "info")
+        _ = mpv_request_log_messages(handle, "warn")
 
         // Retain `metalLayerView` and pass CAMetalLayer pointer via `wid` (PRD §5)
         let layerPtr = Unmanaged.passUnretained(currentMetalLayer).toOpaque()
