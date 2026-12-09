@@ -297,7 +297,7 @@ final class VideoPlayerViewController: UIViewController {
             self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.alongside")
         }, completion: { [weak self] _ in
             self?.view.layoutIfNeeded()
-            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.completion")
+            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.completion", forceNotify: true)
         })
     }
 

@@ -75,8 +75,9 @@ final class MPVEngine: PlayerEngine {
     // Rotation / external resize sync for MoltenVK (`context_moltenvk.m` only reads drawableSize in reconfig)
     private var lastAppliedDrawableSize: (width: Int, height: Int) = (0, 0)
     private var resizeDebounceWorkItem: DispatchWorkItem?
-    private var resizeCropResetWorkItem: DispatchWorkItem?
-    private var pendingResizeCropReset: Bool = false
+    private var resizeVerifyWorkItem: DispatchWorkItem?
+    private var activeResizeCropNudge: Bool = false
+    private var resizeRetryStage: Int = 0
 
     // Last-watched scene thumbnail capture (debounced on pause, immediate on willResignActive / close / episode switch)
     private var pauseThumbWorkItem: DispatchWorkItem?
@@ -154,6 +155,11 @@ final class MPVEngine: PlayerEngine {
             self.emitEvent(.pauseChanged(paused))
             if let handle = self.mpvHandle {
                 self.setPropertyFlagAsync(handle, "pause", paused)
+                if !paused && self.activeResizeCropNudge {
+                    // Send `pause = false` FIRST so clearing `video-crop` applies on the very next frame (no MPSEEK_VERY_EXACT).
+                    self.activeResizeCropNudge = false
+                    self.setPropertyStringAsync(handle, "video-crop", "")
+                }
             }
             if paused {
                 self.persistProgressIfAllowed(sync: false)
@@ -303,7 +309,8 @@ final class MPVEngine: PlayerEngine {
 
     /// Notifies mpv/MoltenVK that `CAMetalLayer.drawableSize` changed (e.g. Portrait <-> Landscape rotation).
     /// Because MPVKit's `context_moltenvk.m` only re-reads `layer.drawableSize` inside `moltenvk_reconfig`,
-    /// nudging `video-crop` (UPDATE_IMGPAR) triggers a fast, hwdec-preserving `vo_reconfig2` both when playing and paused.
+    /// toggling `video-crop` (`""` <-> `"0x0+1+0"`, UPDATE_IMGPAR) triggers a fast, hwdec-preserving `vo_reconfig2`
+    /// both when playing and paused, backed by `osd-width`/`osd-height` verification.
     func notifyDrawableSizeChanged(_ size: CGSize) {
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
@@ -315,7 +322,6 @@ final class MPVEngine: PlayerEngine {
             self.lastAppliedDrawableSize = (w, h)
 
             guard previous.width > 0, previous.height > 0 else { return }
-            guard previous.width != w || previous.height != h else { return }
             guard self.mpvHandle != nil,
                   self.hasFileLoadedForGeneration,
                   self.lifecycleState != .background else {
@@ -323,12 +329,32 @@ final class MPVEngine: PlayerEngine {
             }
 
             self.resizeDebounceWorkItem?.cancel()
+            self.resizeVerifyWorkItem?.cancel()
+            self.resizeVerifyWorkItem = nil
+            self.resizeRetryStage = 0
+
             let work = DispatchWorkItem { [weak self] in
                 self?.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
             }
             self.resizeDebounceWorkItem = work
             self.commandQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
         }
+    }
+
+    private func currentOSDDimensions(_ handle: OpaquePointer) -> (width: Int, height: Int)? {
+        guard let wStr = Self.getPropertyString(handle, "osd-width"),
+              let hStr = Self.getPropertyString(handle, "osd-height"),
+              let w = Int(wStr),
+              let h = Int(hStr),
+              w > 0, h > 0 else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    private func isOSDMatching(_ handle: OpaquePointer, targetWidth: Int, targetHeight: Int) -> Bool {
+        guard let osd = currentOSDDimensions(handle) else { return false }
+        return abs(osd.width - targetWidth) <= 2 && abs(osd.height - targetHeight) <= 2
     }
 
     private func triggerMoltenVKReconfigOnCommandQueue(targetWidth: Int, targetHeight: Int) {
@@ -339,24 +365,85 @@ final class MPVEngine: PlayerEngine {
             return
         }
 
+        if isOSDMatching(handle, targetWidth: targetWidth, targetHeight: targetHeight) {
+            if !telemetry.isPaused && activeResizeCropNudge {
+                activeResizeCropNudge = false
+                setPropertyStringAsync(handle, "video-crop", "")
+            }
+            return
+        }
+
+        // Alternating toggle ("" <-> "0x0+1+0") guarantees `geometry_equal` is always false
+        // so mpv always fires UPDATE_IMGPAR -> vo_reconfig2 -> moltenvk_reconfig.
+        activeResizeCropNudge.toggle()
+        let cropValue = activeResizeCropNudge ? "0x0+1+0" : ""
         DiagnosticLogger.shared.log(
             .info,
             category: "MPVEngine",
-            "Triggering MoltenVK VO reconfig for new drawableSize=\(targetWidth)x\(targetHeight)"
+            "Triggering MoltenVK VO reconfig for drawableSize=\(targetWidth)x\(targetHeight) (paused=\(telemetry.isPaused), crop='\(cropValue)')"
         )
-        pendingResizeCropReset = true
-        setPropertyStringAsync(handle, "video-crop", "0x0+1+0")
+        setPropertyStringAsync(handle, "video-crop", cropValue)
+        scheduleResizeVerifyOnCommandQueue(delay: 0.75)
+    }
 
-        resizeCropResetWorkItem?.cancel()
-        let resetWork = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isShutDown, let h = self.mpvHandle else { return }
-            if self.pendingResizeCropReset {
-                self.pendingResizeCropReset = false
-                self.setPropertyStringAsync(h, "video-crop", "")
+    private func scheduleResizeVerifyOnCommandQueue(delay: TimeInterval) {
+        resizeVerifyWorkItem?.cancel()
+        let currentGen = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  !self.isShutDown,
+                  let handle = self.mpvHandle,
+                  self.generation == currentGen,
+                  self.hasFileLoadedForGeneration,
+                  self.lifecycleState != .background else {
+                return
+            }
+            let expectedW = self.lastAppliedDrawableSize.width
+            let expectedH = self.lastAppliedDrawableSize.height
+            guard expectedW > 1, expectedH > 1 else { return }
+
+            if self.isOSDMatching(handle, targetWidth: expectedW, targetHeight: expectedH) {
+                self.resizeRetryStage = 0
+                return
+            }
+
+            if self.resizeRetryStage == 0 {
+                // Stage 1 retry: toggle video-crop once more (handles VO-thread update_opts race or late animation settle).
+                self.resizeRetryStage = 1
+                self.activeResizeCropNudge.toggle()
+                let cropValue = self.activeResizeCropNudge ? "0x0+1+0" : ""
+                DiagnosticLogger.shared.log(
+                    .warning,
+                    category: "MPVEngine",
+                    "MoltenVK resize verify retry #1 for \(expectedW)x\(expectedH) (crop='\(cropValue)')"
+                )
+                self.setPropertyStringAsync(handle, "video-crop", cropValue)
+                self.scheduleResizeVerifyOnCommandQueue(delay: 0.85)
+            } else if self.resizeRetryStage == 1 {
+                // Stage 2 last-resort fallback (e.g. paused at EOF keep-open=yes where refresh-seek has no frame):
+                // cycle vid=no -> activeVidTrackId + exact seek at savedPosition while keeping pause state (0 audio leak).
+                self.resizeRetryStage = 2
+                let targetVid = self.activeVidTrackId.isEmpty ? "auto" : self.activeVidTrackId
+                let shouldStayPaused = self.telemetry.isPaused || !self.userIntentIsPlaying
+                DiagnosticLogger.shared.log(
+                    .warning,
+                    category: "MPVEngine",
+                    String(format: "MoltenVK resize verify fallback (vid cycle) for %dx%d at %.2fs", expectedW, expectedH, self.savedPosition)
+                )
+                if self.activeResizeCropNudge {
+                    self.activeResizeCropNudge = false
+                    self.setPropertyStringAsync(handle, "video-crop", "")
+                }
+                self.setPropertyFlagAsync(handle, "pause", shouldStayPaused)
+                self.setPropertyStringAsync(handle, "vid", "no")
+                self.setPropertyStringAsync(handle, "vid", targetVid)
+                if self.savedPosition > 0.05 {
+                    self.runCommandAsync(handle, ["seek", String(format: "%.3f", self.savedPosition), "absolute+exact"])
+                }
             }
         }
-        resizeCropResetWorkItem = resetWork
-        commandQueue.asyncAfter(deadline: .now() + 0.25, execute: resetWork)
+        resizeVerifyWorkItem = work
+        commandQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func retryCurrentItem() {
@@ -466,6 +553,10 @@ final class MPVEngine: PlayerEngine {
                     // Ensure audio session & userIntent play/pause stay synced after returning from app switcher / Control Center
                     self.configureAudioSession()
                     self.setPropertyFlagAsync(handle, "pause", !self.userIntentIsPlaying)
+                    if self.userIntentIsPlaying && self.activeResizeCropNudge {
+                        self.activeResizeCropNudge = false
+                        self.setPropertyStringAsync(handle, "video-crop", "")
+                    }
                 }
             }
         }
@@ -730,16 +821,27 @@ final class MPVEngine: PlayerEngine {
                 guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 let osdW = Self.getPropertyString(h, "osd-width") ?? "?"
                 let osdH = Self.getPropertyString(h, "osd-height") ?? "?"
+                let matched = self.isOSDMatching(
+                    h,
+                    targetWidth: self.lastAppliedDrawableSize.width,
+                    targetHeight: self.lastAppliedDrawableSize.height
+                )
                 DiagnosticLogger.shared.log(
                     .info,
                     category: "MPVEngine",
-                    "MPV_EVENT_VIDEO_RECONFIG | osd=\(osdW)x\(osdH) pendingCropReset=\(self.pendingResizeCropReset)"
+                    "MPV_EVENT_VIDEO_RECONFIG | osd=\(osdW)x\(osdH) target=\(self.lastAppliedDrawableSize.width)x\(self.lastAppliedDrawableSize.height) matched=\(matched) cropNudge=\(self.activeResizeCropNudge)"
                 )
-                if self.pendingResizeCropReset {
-                    self.pendingResizeCropReset = false
-                    self.resizeCropResetWorkItem?.cancel()
-                    self.resizeCropResetWorkItem = nil
-                    self.setPropertyStringAsync(h, "video-crop", "")
+                if matched {
+                    self.resizeVerifyWorkItem?.cancel()
+                    self.resizeVerifyWorkItem = nil
+                    self.resizeRetryStage = 0
+                    // While playing, clear the 1px crop nudge on the very next frame (~16ms).
+                    // While paused, keep the invisible 1px nudge to avoid a second MPSEEK_VERY_EXACT seek;
+                    // it clears cleanly on next rotation toggle or on setPaused(false).
+                    if !self.telemetry.isPaused && self.activeResizeCropNudge {
+                        self.activeResizeCropNudge = false
+                        self.setPropertyStringAsync(h, "video-crop", "")
+                    }
                 }
             }
 
@@ -993,6 +1095,15 @@ final class MPVEngine: PlayerEngine {
         cancelRecoveryWatchdogOnCommandQueue()
         pauseThumbWorkItem?.cancel()
         pauseThumbWorkItem = nil
+        resizeDebounceWorkItem?.cancel()
+        resizeDebounceWorkItem = nil
+        resizeVerifyWorkItem?.cancel()
+        resizeVerifyWorkItem = nil
+        resizeRetryStage = 0
+        if activeResizeCropNudge {
+            activeResizeCropNudge = false
+            setPropertyStringAsync(handle, "video-crop", "")
+        }
 
         // When switching Prev/Next episode, save outgoing episode's last frame & progress before loading the next video
         if let outgoing = currentItem, outgoing.fileId != item.fileId {
@@ -1083,6 +1194,10 @@ final class MPVEngine: PlayerEngine {
             runCommandAsync(handle, ["seek", String(format: "%.3f", savedPosition), "absolute+exact"])
         }
         setPropertyFlagAsync(handle, "pause", !userIntentIsPlaying)
+        if userIntentIsPlaying && activeResizeCropNudge {
+            activeResizeCropNudge = false
+            setPropertyStringAsync(handle, "video-crop", "")
+        }
 
         DiagnosticLogger.shared.log(
             .info,
@@ -1128,6 +1243,12 @@ final class MPVEngine: PlayerEngine {
         let shouldPause = !userIntentIsPlaying
 
         emitStatus("Membuat ulang engine...")
+        resizeDebounceWorkItem?.cancel()
+        resizeDebounceWorkItem = nil
+        resizeVerifyWorkItem?.cancel()
+        resizeVerifyWorkItem = nil
+        activeResizeCropNudge = false
+        resizeRetryStage = 0
         destroyHandleOnCommandQueue()
 
         // Recreate MetalLayerView on main thread synchronously from commandQueue (never vice versa!)
@@ -1178,9 +1299,10 @@ final class MPVEngine: PlayerEngine {
             self.stateLock.unlock()
             self.resizeDebounceWorkItem?.cancel()
             self.resizeDebounceWorkItem = nil
-            self.resizeCropResetWorkItem?.cancel()
-            self.resizeCropResetWorkItem = nil
-            self.pendingResizeCropReset = false
+            self.resizeVerifyWorkItem?.cancel()
+            self.resizeVerifyWorkItem = nil
+            self.activeResizeCropNudge = false
+            self.resizeRetryStage = 0
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.destroyHandleOnCommandQueue()
             self.setLifecycleStateOnCommandQueue(.idle)

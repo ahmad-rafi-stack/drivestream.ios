@@ -94,7 +94,7 @@ final class MetalLayerView: UIView {
     }
 
     /// Explicitly updates `contentsScale` and `drawableSize` in physical pixels inside a non-animated CATransaction.
-    func syncDrawableSize(reason: String) {
+    func syncDrawableSize(reason: String, forceNotify: Bool = false) {
         guard bounds.width.isFinite,
               bounds.height.isFinite,
               bounds.width > 1.0,
@@ -139,6 +139,8 @@ final class MetalLayerView: UIView {
                     metalLayer.drawableSize.height
                 )
             )
+            onDrawableSizeChanged?(targetDrawable)
+        } else if forceNotify {
             onDrawableSizeChanged?(targetDrawable)
         }
     }
