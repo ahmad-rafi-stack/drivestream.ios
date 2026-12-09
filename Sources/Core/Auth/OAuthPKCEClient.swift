@@ -152,7 +152,7 @@ final class OAuthPKCEClient {
         DiagnosticLogger.shared.log(
             .info,
             category: "OAuth",
-            "OAuth sign-in succeeded | permissionId=\(account.accountId) email=\(account.email) hasRefreshToken=\(finalRefreshToken != nil)"
+            "OAuth sign-in succeeded | permissionId=\(account.accountId) hasRefreshToken=\(finalRefreshToken != nil)"
         )
         return (account, finalToken)
     }

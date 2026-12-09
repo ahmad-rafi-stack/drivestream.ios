@@ -32,14 +32,18 @@ final class DiagnosticLogger {
     private static let redactionRules: [(regex: NSRegularExpression, template: String)] = {
         let specs: [(String, String)] = [
             // Authorization headers (Bearer or generic scheme)
-            ("(?i)(authorization\\s*[:=]\\s*(?:bearer\\s+)?)[^\\s,;\"'\\]\\}]+", "$1[REDACTED]"),
-            // Sensitive URL query parameters
-            ("(?i)([?&](?:access_token|refresh_token|id_token|token|key|code|client_secret)=)[^&\\s\"']+", "$1[REDACTED]"),
+            ("(?i)(\\bauthorization\\s*[:=]\\s*(?:bearer\\s+)?)[^\\s,;\"'\\]\\}]+", "$1[REDACTED]"),
+            // Standalone Bearer tokens
+            ("(?i)(\\bbearer\\s+)[A-Za-z0-9._~+/\\-]+=*", "$1[REDACTED]"),
+            // Sensitive URL query or form parameters (with or without leading ? / &; strict word boundaries so statusCode=/codec=/persistenceKey= are preserved)
+            ("(?i)((?:^|[?&\\s,;\"'])\\b(?:access_token|refresh_token|id_token|token|key|code|code_verifier|client_secret)\\b\\s*=\\s*)[^&\\s,;\"'\\]\\}]+", "$1[REDACTED]"),
             // Sensitive JSON string fields
-            ("(?i)(\"(?:access_token|refresh_token|id_token|client_secret|authorization)\"\\s*:\\s*\")[^\"]+(\")", "$1[REDACTED]$2"),
+            ("(?i)(\"(?:access_token|refresh_token|id_token|client_secret|authorization|code_verifier|email|emailAddress)\"\\s*:\\s*\")[^\"]+(\")", "$1[REDACTED]$2"),
             // Google OAuth access & refresh token formats
             ("\\bya29\\.[A-Za-z0-9._\\-]+", "[REDACTED_TOKEN]"),
-            ("\\b1//[A-Za-z0-9_\\-]+", "[REDACTED_TOKEN]")
+            ("\\b1//[A-Za-z0-9_\\-]+", "[REDACTED_TOKEN]"),
+            // Email addresses (PII)
+            ("\\b[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}\\b", "[REDACTED_EMAIL]")
         ]
         return specs.compactMap { pattern, template in
             guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {

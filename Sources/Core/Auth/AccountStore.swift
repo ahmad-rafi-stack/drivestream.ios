@@ -87,7 +87,7 @@ final class AccountStore: ObservableObject {
         DiagnosticLogger.shared.log(
             .info,
             category: "AccountStore",
-            "Upserted account id=\(account.accountId) email=\(account.email) total=\(updatedList.count)"
+            "Upserted account id=\(account.accountId) total=\(updatedList.count)"
         )
     }
 
