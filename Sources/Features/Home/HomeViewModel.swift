@@ -27,8 +27,9 @@ final class HomeViewModel: ObservableObject {
             ActiveSessionStore.shared.clearActiveSession(sync: false)
             return
         }
-        guard let account = AccountStore.shared.account(for: session.accountId) ?? AccountStore.shared.activeAccount else {
-            errorMessage = "Akun Google Drive untuk sesi ini tidak ditemukan."
+        guard let account = AccountStore.shared.account(for: session.accountId) else {
+            ActiveSessionStore.shared.clearActiveSession(sync: false)
+            errorMessage = "Akun Google Drive untuk sesi ini sudah dihapus."
             return
         }
         guard !account.needsReauth else {
@@ -74,7 +75,7 @@ final class HomeViewModel: ObservableObject {
     }
 
     func openWatchRecord(_ record: WatchRecord) {
-        guard let account = AccountStore.shared.account(for: record.accountId) ?? AccountStore.shared.activeAccount else {
+        guard let account = AccountStore.shared.account(for: record.accountId) else {
             errorMessage = "Akun Google Drive untuk riwayat ini tidak ditemukan."
             return
         }

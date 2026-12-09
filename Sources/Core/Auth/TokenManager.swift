@@ -82,7 +82,14 @@ actor TokenManager {
         inFlightRefreshes[accountId]?.task.cancel()
         inFlightRefreshes.removeValue(forKey: accountId)
 
+        let deletedFileIds = ActiveSessionStore.shared.watchRecords(for: accountId).map { $0.fileId }
         AccountStore.shared.deleteAccountLocally(accountId: accountId)
+        ActiveSessionStore.shared.removeAllData(forAccountId: accountId, sync: true)
+        HiddenFoldersStore.shared.removeAll(forAccountId: accountId)
+        FolderTrackPreferencesStore.shared.removeAll(forAccountId: accountId)
+        ContinueThumbCache.shared.removeAll(forAccountId: accountId, legacyFileIds: deletedFileIds)
+        DriveImagePipeline.shared.clearCaches(forAccountId: accountId)
+        ExternalSubtitleManager.shared.clearCache(forAccountId: accountId)
 
         if let rawToken = tokenToRevoke, !rawToken.isEmpty {
             await bestEffortRevoke(token: rawToken, accountId: accountId)

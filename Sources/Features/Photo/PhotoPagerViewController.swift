@@ -191,8 +191,8 @@ final class PhotoPagerViewController: UIViewController, UIPageViewControllerData
             let idx = center + offset
             guard validRange.contains(idx), prefetchTasks[idx] == nil else { continue }
             let item = items[idx]
-            if DriveImagePipeline.shared.cachedPreviewImage(for: item) != nil ||
-               DriveImagePipeline.shared.cachedFullImage(for: item) != nil {
+            if DriveImagePipeline.shared.cachedPreviewImage(for: item, accountId: accountId) != nil ||
+               DriveImagePipeline.shared.cachedFullImage(for: item, accountId: accountId) != nil {
                 continue
             }
             let accId = accountId

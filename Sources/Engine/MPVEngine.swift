@@ -1213,7 +1213,7 @@ final class MPVEngine: PlayerEngine {
             return
         }
         lastThumbCaptureAt = Date()
-        ContinueThumbCache.shared.saveThumbnail(thumbImage, for: item.fileId, quality: 0.72)
+        ContinueThumbCache.shared.saveThumbnail(thumbImage, accountId: item.accountId, fileId: item.fileId, quality: 0.72)
 
         let elapsedMs = Int(Date().timeIntervalSince(startAt) * 1000)
         DiagnosticLogger.shared.log(

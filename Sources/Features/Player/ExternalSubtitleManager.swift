@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Auto-detects and caches external subtitle files (.ass, .ssa, .srt, .vtt) in `Library/Caches/Subs/` (PRD §8).
@@ -39,10 +40,11 @@ final class ExternalSubtitleManager {
         }
     }
 
-    /// Downloads (or reuses cached) external subtitle file into `Library/Caches/Subs/`.
+    /// Downloads (or reuses cached) external subtitle file into `Library/Caches/Subs/` scoped per account.
     func downloadSubtitleIfNeeded(accountId: String, item: DriveItem) async throws -> URL {
         let safeExt = item.fileExtension.isEmpty ? "srt" : item.fileExtension
-        let safeFileName = "\(item.effectiveId)_\(item.modifiedTime?.replacingOccurrences(of: ":", with: "-") ?? "0").\(safeExt)"
+        let accPrefix = Self.accountPrefix(for: accountId)
+        let safeFileName = "\(accPrefix)_\(item.effectiveId)_\(item.modifiedTime?.replacingOccurrences(of: ":", with: "-") ?? "0").\(safeExt)"
         let localURL = subsDirURL.appendingPathComponent(safeFileName)
 
         if fileManager.fileExists(atPath: localURL.path) {
@@ -90,6 +92,20 @@ final class ExternalSubtitleManager {
                 try? fileManager.removeItem(at: url)
             }
         }
+    }
+
+    func clearCache(forAccountId accountId: String) {
+        let prefix = "\(Self.accountPrefix(for: accountId))_"
+        if let files = try? fileManager.contentsOfDirectory(at: subsDirURL, includingPropertiesForKeys: nil) {
+            for url in files where url.lastPathComponent.hasPrefix(prefix) {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func accountPrefix(for accountId: String) -> String {
+        let digest = SHA256.hash(data: Data(accountId.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     static func normalizedBaseName(_ fileName: String) -> String {

@@ -17,7 +17,8 @@ struct HomeView: View {
         NavigationView {
             List {
                 if let activeSession = sessionStore.activeSession,
-                   activeSession.sourceKind == .googleDrive {
+                   activeSession.sourceKind == .googleDrive,
+                   accountStore.accounts.contains(where: { $0.accountId == activeSession.accountId }) {
                     jetsamRecoverySection(activeSession)
                 }
 
@@ -194,7 +195,7 @@ private struct ContinueWatchingRowView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.purple.opacity(0.16))
 
-                if let thumb = ContinueThumbCache.shared.loadThumbnail(for: record.fileId) {
+                if let thumb = ContinueThumbCache.shared.loadThumbnail(accountId: record.accountId, fileId: record.fileId) {
                     Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()

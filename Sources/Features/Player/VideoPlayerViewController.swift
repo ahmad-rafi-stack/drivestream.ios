@@ -995,7 +995,7 @@ final class VideoPlayerViewController: UIViewController {
     private func applyFolderTrackPreferencesIfNeeded(tracks: [MediaTrack]) {
         guard !hasAppliedFolderTrackPrefs, !tracks.isEmpty else { return }
         let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
-        guard let prefs = FolderTrackPreferencesStore.shared.preferences(for: folderId) else {
+        guard let prefs = FolderTrackPreferencesStore.shared.preferences(accountId: accountId, folderId: folderId) else {
             return
         }
         hasAppliedFolderTrackPrefs = true
@@ -1537,17 +1537,19 @@ final class VideoPlayerViewController: UIViewController {
         let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
         let noneSelected = !audioTracks.contains(where: { $0.isSelected })
         sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
-            self?.engine?.select(nil, kind: .audio)
-            FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .audio, track: nil)
-            self?.scheduleHUDAutoHide()
+            guard let self = self else { return }
+            self.engine?.select(nil, kind: .audio)
+            FolderTrackPreferencesStore.shared.saveTrackSelection(accountId: self.accountId, folderId: folderId, kind: .audio, track: nil)
+            self.scheduleHUDAutoHide()
         })
 
         for track in audioTracks {
             let prefix = track.isSelected ? "✓ " : ""
             sheet.addAction(UIAlertAction(title: prefix + track.displayTitle, style: .default) { [weak self] _ in
-                self?.engine?.select(track, kind: .audio)
-                FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .audio, track: track)
-                self?.scheduleHUDAutoHide()
+                guard let self = self else { return }
+                self.engine?.select(track, kind: .audio)
+                FolderTrackPreferencesStore.shared.saveTrackSelection(accountId: self.accountId, folderId: folderId, kind: .audio, track: track)
+                self.scheduleHUDAutoHide()
             })
         }
         sheet.addAction(UIAlertAction(title: "Batal", style: .cancel) { [weak self] _ in
@@ -1565,18 +1567,20 @@ final class VideoPlayerViewController: UIViewController {
         let folderId = playlistLoader?.folderId ?? currentVideo.parents.first
         let noneSelected = !subTracks.contains(where: { $0.isSelected })
         sheet.addAction(UIAlertAction(title: noneSelected ? "✓ Mati" : "Mati", style: .default) { [weak self] _ in
-            self?.engine?.select(nil, kind: .subtitle)
-            FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .subtitle, track: nil)
-            self?.scheduleHUDAutoHide()
+            guard let self = self else { return }
+            self.engine?.select(nil, kind: .subtitle)
+            FolderTrackPreferencesStore.shared.saveTrackSelection(accountId: self.accountId, folderId: folderId, kind: .subtitle, track: nil)
+            self.scheduleHUDAutoHide()
         })
 
         for track in subTracks {
             let prefix = track.isSelected ? "✓ " : ""
             let tag = track.isExternal ? " [Eksternal]" : ""
             sheet.addAction(UIAlertAction(title: prefix + track.displayTitle + tag, style: .default) { [weak self] _ in
-                self?.engine?.select(track, kind: .subtitle)
-                FolderTrackPreferencesStore.shared.saveTrackSelection(folderId: folderId, kind: .subtitle, track: track)
-                self?.scheduleHUDAutoHide()
+                guard let self = self else { return }
+                self.engine?.select(track, kind: .subtitle)
+                FolderTrackPreferencesStore.shared.saveTrackSelection(accountId: self.accountId, folderId: folderId, kind: .subtitle, track: track)
+                self.scheduleHUDAutoHide()
             })
         }
 

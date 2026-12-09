@@ -185,6 +185,47 @@ final class ActiveSessionStore: ObservableObject {
         return watchRecordsCache[key]
     }
 
+    func removeAllData(forAccountId accountId: String, sync: Bool = false) {
+        cacheLock.lock()
+        let keysToRemove = watchRecordsCache.compactMap { $0.value.accountId == accountId ? $0.key : nil }
+        for key in keysToRemove {
+            watchRecordsCache.removeValue(forKey: key)
+        }
+        let snapshotMap = watchRecordsCache
+        let sortedList = sortedWatchRecordsLocked()
+        cacheLock.unlock()
+
+        publishWatchRecords(sortedList)
+
+        let work = {
+            if !keysToRemove.isEmpty, let data = try? self.encoder.encode(snapshotMap) {
+                try? data.write(to: self.watchRecordsURL, options: .atomic)
+            }
+            if let existingSession = self.loadActiveSessionFromDisk(), existingSession.accountId == accountId {
+                if self.fileManager.fileExists(atPath: self.activeSessionURL.path) {
+                    try? self.fileManager.removeItem(at: self.activeSessionURL)
+                }
+                self.publishActiveSession(nil)
+            } else {
+                DispatchQueue.main.async {
+                    if self.activeSession?.accountId == accountId {
+                        self.activeSession = nil
+                    }
+                }
+            }
+        }
+        if sync {
+            queue.sync(execute: work)
+        } else {
+            queue.async(execute: work)
+        }
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "Persistence",
+            "Removed \(keysToRemove.count) watch record(s) and active session for account \(accountId)"
+        )
+    }
+
     private func loadActiveSessionFromDisk() -> ActivePlayerSession? {
         guard let data = try? Data(contentsOf: activeSessionURL) else { return nil }
         return try? decoder.decode(ActivePlayerSession.self, from: data)

@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -25,17 +26,28 @@ final class ContinueThumbCache: ObservableObject {
         try? fileManager.createDirectory(at: thumbsDirURL, withIntermediateDirectories: true)
     }
 
-    func thumbnailURL(for fileId: String) -> URL {
-        let safeId = fileId.replacingOccurrences(of: "/", with: "_")
-        return thumbsDirURL.appendingPathComponent("\(safeId).jpg")
+    private static func accountPrefix(for accountId: String) -> String {
+        let digest = SHA256.hash(data: Data(accountId.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    func loadThumbnail(for fileId: String) -> UIImage? {
-        let key = fileId as NSString
+    private static func memoryKey(accountId: String, fileId: String) -> NSString {
+        return "\(accountId)::\(fileId)" as NSString
+    }
+
+    func thumbnailURL(accountId: String, fileId: String) -> URL {
+        let safeId = fileId.replacingOccurrences(of: "/", with: "_")
+        let prefix = Self.accountPrefix(for: accountId)
+        return thumbsDirURL.appendingPathComponent("\(prefix)_\(safeId).jpg")
+    }
+
+    func loadThumbnail(accountId: String, fileId: String) -> UIImage? {
+        guard !accountId.isEmpty else { return nil }
+        let key = Self.memoryKey(accountId: accountId, fileId: fileId)
         if let mem = memoryCache.object(forKey: key) {
             return mem
         }
-        let url = thumbnailURL(for: fileId)
+        let url = thumbnailURL(accountId: accountId, fileId: fileId)
         guard fileManager.fileExists(atPath: url.path),
               let img = UIImage(contentsOfFile: url.path) else {
             return nil
@@ -44,11 +56,12 @@ final class ContinueThumbCache: ObservableObject {
         return img
     }
 
-    func saveThumbnail(_ image: UIImage, for fileId: String, quality: CGFloat = 0.72) {
-        let key = fileId as NSString
+    func saveThumbnail(_ image: UIImage, accountId: String, fileId: String, quality: CGFloat = 0.72) {
+        guard !accountId.isEmpty else { return }
+        let key = Self.memoryKey(accountId: accountId, fileId: fileId)
         storeInMemory(image, forKey: key)
 
-        let url = thumbnailURL(for: fileId)
+        let url = thumbnailURL(accountId: accountId, fileId: fileId)
         queue.async { [weak self] in
             if let jpeg = image.jpegData(compressionQuality: quality) {
                 try? jpeg.write(to: url, options: .atomic)
@@ -61,7 +74,8 @@ final class ContinueThumbCache: ObservableObject {
 
     /// Fallback only when no captured scene frame exists yet on disk.
     func cacheFallbackThumbnailIfMissing(for item: DriveItem, accountId: String) {
-        let url = thumbnailURL(for: item.effectiveId)
+        guard !accountId.isEmpty else { return }
+        let url = thumbnailURL(accountId: accountId, fileId: item.effectiveId)
         if fileManager.fileExists(atPath: url.path) { return }
         guard item.thumbnailLink != nil else { return }
 
@@ -69,8 +83,28 @@ final class ContinueThumbCache: ObservableObject {
             if let img = await DriveImagePipeline.shared.loadThumbnail(for: item, accountId: accountId) {
                 // Only write fallback if a real scene frame wasn't captured in the meantime
                 if !self.fileManager.fileExists(atPath: url.path) {
-                    self.saveThumbnail(img, for: item.effectiveId, quality: 0.72)
+                    self.saveThumbnail(img, accountId: accountId, fileId: item.effectiveId, quality: 0.72)
                 }
+            }
+        }
+    }
+
+    func removeAll(forAccountId accountId: String, legacyFileIds: [String] = []) {
+        memoryCache.removeAllObjects()
+        let prefix = "\(Self.accountPrefix(for: accountId))_"
+        let legacyNames = Set(legacyFileIds.map { "\($0.replacingOccurrences(of: "/", with: "_")).jpg" })
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if let files = try? self.fileManager.contentsOfDirectory(at: self.thumbsDirURL, includingPropertiesForKeys: nil) {
+                for url in files {
+                    let name = url.lastPathComponent
+                    if name.hasPrefix(prefix) || legacyNames.contains(name) {
+                        try? self.fileManager.removeItem(at: url)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.revision &+= 1
             }
         }
     }

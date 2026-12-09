@@ -152,7 +152,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         errorStack.isHidden = true
 
         // Layer 0 (0ms): already cached full 2048px image
-        if let cachedFull = DriveImagePipeline.shared.cachedFullImage(for: item) {
+        if let cachedFull = DriveImagePipeline.shared.cachedFullImage(for: item, accountId: accountId) {
             hasPreviewLoaded = true
             hasFullResLoaded = true
             applyImage(cachedFull, preserveZoom: false)
@@ -160,7 +160,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         }
 
         // Layer 1 (0ms): already cached =s1600 preview
-        if let cachedPreview = DriveImagePipeline.shared.cachedPreviewImage(for: item) {
+        if let cachedPreview = DriveImagePipeline.shared.cachedPreviewImage(for: item, accountId: accountId) {
             hasPreviewLoaded = true
             applyImage(cachedPreview, preserveZoom: false)
             scheduleBackgroundFullResUpgrade()
@@ -168,7 +168,7 @@ final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
         }
 
         // Show grid thumbnail immediately (0ms) while =s1600 preview loads
-        if let thumb = DriveImagePipeline.shared.cachedThumbnail(for: item) {
+        if let thumb = DriveImagePipeline.shared.cachedThumbnail(for: item, accountId: accountId) {
             imageView.image = thumb
             updateImageLayoutForCurrentBounds()
         } else {

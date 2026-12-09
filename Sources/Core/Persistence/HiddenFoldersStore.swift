@@ -94,6 +94,22 @@ final class HiddenFoldersStore: ObservableObject {
         DiagnosticLogger.shared.log(.info, category: "HiddenFolders", "Unhid folder \(folderId)")
     }
 
+    func removeAll(forAccountId accountId: String) {
+        lock.lock()
+        let removedCount = hiddenFoldersBacking.filter { $0.accountId == accountId }.count
+        guard removedCount > 0 else {
+            lock.unlock()
+            return
+        }
+        let updated = hiddenFoldersBacking.filter { $0.accountId != accountId }
+        hiddenFoldersBacking = updated
+        hiddenIdSet = Set(updated.map { $0.id })
+        lock.unlock()
+
+        persistAndPublish(updated)
+        DiagnosticLogger.shared.log(.info, category: "HiddenFolders", "Removed \(removedCount) hidden folder(s) for account \(accountId)")
+    }
+
     private func persistAndPublish(_ updated: [HiddenFolderRecord]) {
         queue.async { [encoder, fileURL] in
             if let data = try? encoder.encode(updated) {

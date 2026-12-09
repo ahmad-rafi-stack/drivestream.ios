@@ -62,31 +62,79 @@ final class FolderTrackPreferencesStore {
         }
     }
 
-    func preferences(for folderId: String?) -> FolderTrackPreferences? {
-        guard let folderId = folderId, !folderId.isEmpty else { return nil }
+    func preferences(accountId: String, folderId: String?) -> FolderTrackPreferences? {
+        guard !accountId.isEmpty, let folderId = folderId, !folderId.isEmpty else { return nil }
+        let scopedKey = Self.scopedKey(accountId: accountId, folderId: folderId)
         lock.lock()
-        defer { lock.unlock() }
-        return prefsByFolder[folderId]
+        if let existing = prefsByFolder[scopedKey] {
+            lock.unlock()
+            return existing
+        }
+        // Lazy migration for legacy unscoped `folderId` keys from v0.5.x
+        if let legacy = prefsByFolder.removeValue(forKey: folderId) {
+            prefsByFolder[scopedKey] = legacy
+            let snapshot = prefsByFolder
+            lock.unlock()
+            persistAsync(snapshot)
+            return legacy
+        }
+        lock.unlock()
+        return nil
     }
 
-    func saveTrackSelection(folderId: String?, kind: TrackKind, track: MediaTrack?) {
-        guard let folderId = folderId, !folderId.isEmpty else { return }
+    func saveTrackSelection(accountId: String, folderId: String?, kind: TrackKind, track: MediaTrack?) {
+        guard !accountId.isEmpty, let folderId = folderId, !folderId.isEmpty else { return }
         guard kind == .audio || kind == .subtitle else { return }
 
+        let scopedKey = Self.scopedKey(accountId: accountId, folderId: folderId)
         let pref = track.map { TrackPreference.from(track: $0) } ?? TrackPreference.disabled
 
         lock.lock()
-        var current = prefsByFolder[folderId] ?? FolderTrackPreferences(audio: nil, subtitle: nil, updatedAt: Date())
+        var current = prefsByFolder[scopedKey]
+            ?? prefsByFolder.removeValue(forKey: folderId)
+            ?? FolderTrackPreferences(audio: nil, subtitle: nil, updatedAt: Date())
         if kind == .audio {
             current.audio = pref
         } else {
             current.subtitle = pref
         }
         current.updatedAt = Date()
-        prefsByFolder[folderId] = current
+        prefsByFolder[scopedKey] = current
+        prefsByFolder.removeValue(forKey: folderId)
         let snapshot = prefsByFolder
         lock.unlock()
 
+        persistAsync(snapshot)
+    }
+
+    func removeAll(forAccountId accountId: String) {
+        guard !accountId.isEmpty else { return }
+        let prefix = "\(accountId)::"
+        lock.lock()
+        let keysToRemove = prefsByFolder.keys.filter { $0.hasPrefix(prefix) }
+        guard !keysToRemove.isEmpty else {
+            lock.unlock()
+            return
+        }
+        for key in keysToRemove {
+            prefsByFolder.removeValue(forKey: key)
+        }
+        let snapshot = prefsByFolder
+        lock.unlock()
+
+        persistAsync(snapshot)
+        DiagnosticLogger.shared.log(
+            .info,
+            category: "TrackPrefs",
+            "Removed \(keysToRemove.count) folder track pref(s) for account \(accountId)"
+        )
+    }
+
+    private static func scopedKey(accountId: String, folderId: String) -> String {
+        return "\(accountId)::\(folderId)"
+    }
+
+    private func persistAsync(_ snapshot: [String: FolderTrackPreferences]) {
         queue.async { [encoder, fileURL] in
             if let data = try? encoder.encode(snapshot) {
                 try? data.write(to: fileURL, options: .atomic)

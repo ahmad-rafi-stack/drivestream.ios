@@ -592,12 +592,13 @@ private struct DriveThumbnailView: View {
         }
         .frame(width: size.width, height: size.height)
         .cornerRadius(8)
-        .task(id: "\(item.cacheKey)|\(item.isVideo ? thumbRevision : 0)") {
+        .task(id: "\(accountId)|\(item.cacheKey)|\(item.isVideo ? thumbRevision : 0)") {
             guard !item.isFolder else {
                 image = nil
                 return
             }
-            if item.isVideo, let sceneThumb = ContinueThumbCache.shared.loadThumbnail(for: item.effectiveId) {
+            if item.isVideo, !accountId.isEmpty,
+               let sceneThumb = ContinueThumbCache.shared.loadThumbnail(accountId: accountId, fileId: item.effectiveId) {
                 image = sceneThumb
                 return
             }
@@ -605,7 +606,7 @@ private struct DriveThumbnailView: View {
                 image = nil
                 return
             }
-            if let cached = DriveImagePipeline.shared.cachedThumbnail(for: item) {
+            if let cached = DriveImagePipeline.shared.cachedThumbnail(for: item, accountId: accountId) {
                 image = cached
                 return
             }

@@ -104,6 +104,19 @@ final class DriveImagePipeline {
         DiagnosticLogger.shared.log(.info, category: "ImageCache", "Cleared all memory & disk image caches")
     }
 
+    func clearCaches(forAccountId accountId: String) {
+        memoryCache.removeAllObjects()
+        let prefix = "\(Self.accountPrefix(for: accountId))_"
+        diskQueue.async { [fileManager, cacheDirURL] in
+            if let files = try? fileManager.contentsOfDirectory(at: cacheDirURL, includingPropertiesForKeys: nil) {
+                for file in files where file.lastPathComponent.hasPrefix(prefix) {
+                    try? fileManager.removeItem(at: file)
+                }
+            }
+        }
+        DiagnosticLogger.shared.log(.info, category: "ImageCache", "Cleared image caches for account \(accountId)")
+    }
+
     func diskCacheSizeBytes() -> Int64 {
         return diskQueue.sync {
             computeDiskCacheSizeLocked()
@@ -138,8 +151,8 @@ final class DriveImagePipeline {
 
     // MARK: - Thumbnail Loading (Grid / List)
 
-    func cachedThumbnail(for item: DriveItem) -> UIImage? {
-        let key = "thumb_\(item.cacheKey)"
+    func cachedThumbnail(for item: DriveItem, accountId: String) -> UIImage? {
+        let key = Self.scopedKey(prefix: "thumb", accountId: accountId, item: item)
         return memoryCache.object(forKey: key as NSString)
     }
 
@@ -148,12 +161,12 @@ final class DriveImagePipeline {
             return nil
         }
 
-        let key = "thumb_\(item.cacheKey)"
+        let key = Self.scopedKey(prefix: "thumb", accountId: accountId, item: item)
         if let mem = memoryCache.object(forKey: key as NSString) {
             return mem
         }
 
-        let diskURL = diskFileURL(forKey: key)
+        let diskURL = diskFileURL(accountId: accountId, forKey: key)
         if fileManager.fileExists(atPath: diskURL.path),
            let diskImg = Self.downsampleImage(at: diskURL, maxPixelSize: Self.thumbnailMaxPixelSize) {
             storeInMemory(diskImg, forKey: key)
@@ -194,22 +207,22 @@ final class DriveImagePipeline {
 
     // MARK: - Fast Preview Loading (=s1600, ~100-200 KB for instant Photo Viewer swiping)
 
-    func cachedPreviewImage(for item: DriveItem) -> UIImage? {
-        let key = "prev1600_\(item.cacheKey)"
+    func cachedPreviewImage(for item: DriveItem, accountId: String) -> UIImage? {
+        let key = Self.scopedKey(prefix: "prev1600", accountId: accountId, item: item)
         return memoryCache.object(forKey: key as NSString)
     }
 
     func loadPreviewImage(for item: DriveItem, accountId: String) async throws -> UIImage {
-        if let full = cachedFullImage(for: item) {
+        if let full = cachedFullImage(for: item, accountId: accountId) {
             return full
         }
 
-        let key = "prev1600_\(item.cacheKey)"
+        let key = Self.scopedKey(prefix: "prev1600", accountId: accountId, item: item)
         if let mem = memoryCache.object(forKey: key as NSString) {
             return mem
         }
 
-        let diskURL = diskFileURL(forKey: key)
+        let diskURL = diskFileURL(accountId: accountId, forKey: key)
         if fileManager.fileExists(atPath: diskURL.path),
            let diskImg = Self.downsampleImage(at: diskURL, maxPixelSize: Self.previewMaxPixelSize) {
             storeInMemory(diskImg, forKey: key)
@@ -265,18 +278,18 @@ final class DriveImagePipeline {
 
     // MARK: - Full Photo Loading (Photo Viewer — 2048 px ImageIO Downsampling)
 
-    func cachedFullImage(for item: DriveItem) -> UIImage? {
-        let key = "full_\(item.cacheKey)"
+    func cachedFullImage(for item: DriveItem, accountId: String) -> UIImage? {
+        let key = Self.scopedKey(prefix: "full", accountId: accountId, item: item)
         return memoryCache.object(forKey: key as NSString)
     }
 
     func loadFullImage(for item: DriveItem, accountId: String) async throws -> UIImage {
-        let key = "full_\(item.cacheKey)"
+        let key = Self.scopedKey(prefix: "full", accountId: accountId, item: item)
         if let mem = memoryCache.object(forKey: key as NSString) {
             return mem
         }
 
-        let diskURL = diskFileURL(forKey: key)
+        let diskURL = diskFileURL(accountId: accountId, forKey: key)
         if fileManager.fileExists(atPath: diskURL.path) {
             await decodeSemaphore.acquire()
             defer { Task { await decodeSemaphore.release() } }
@@ -381,10 +394,20 @@ final class DriveImagePipeline {
         memoryCache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
-    private func diskFileURL(forKey key: String) -> URL {
+    private static func scopedKey(prefix: String, accountId: String, item: DriveItem) -> String {
+        return "\(prefix)_\(accountId)_\(item.cacheKey)"
+    }
+
+    private static func accountPrefix(for accountId: String) -> String {
+        let digest = SHA256.hash(data: Data(accountId.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func diskFileURL(accountId: String, forKey key: String) -> URL {
+        let accPrefix = Self.accountPrefix(for: accountId)
         let digest = SHA256.hash(data: Data(key.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return cacheDirURL.appendingPathComponent(hex)
+        return cacheDirURL.appendingPathComponent("\(accPrefix)_\(hex)")
     }
 
     private func touchFile(_ url: URL) {
