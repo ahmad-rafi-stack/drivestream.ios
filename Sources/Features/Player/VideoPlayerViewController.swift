@@ -11,14 +11,17 @@ final class VideoPlayerViewController: UIViewController {
     private let accountId: String
     private let renderer: RendererOption
     private var initialStartAt: Double
+    private var initialDuration: Double
     private let playlistLoader: FolderPlaylistLoader?
 
     private var engine: MPVEngine!
     private var currentMetalView: MetalLayerView!
     private var hasShutDown = false
 
-    // View Hierarchy (strict sibling isolation: video -> gestureSurface -> feedback -> HUD -> lockOverlay)
+    // View Hierarchy (strict sibling isolation: video -> poster -> gestureSurface -> feedback -> HUD -> lockOverlay)
     private let videoContainerView = UIView()
+    private let posterImageView = UIImageView()
+    private var posterFallbackTask: Task<Void, Never>?
     private let gestureSurface = UIView()
     private let leftRippleView = SeekRippleOverlayView()
     private let rightRippleView = SeekRippleOverlayView()
@@ -144,6 +147,7 @@ final class VideoPlayerViewController: UIViewController {
         accountId: String,
         renderer: RendererOption = .gpuNext,
         startAt: Double = 0,
+        initialDuration: Double = 0,
         playlistLoader: FolderPlaylistLoader? = nil,
         restoreOrientationMode: String? = nil,
         restoreScreenLocked: Bool = false
@@ -152,6 +156,7 @@ final class VideoPlayerViewController: UIViewController {
         self.accountId = accountId
         self.renderer = renderer
         self.initialStartAt = max(0, startAt)
+        self.initialDuration = (initialDuration.isFinite && initialDuration > 0) ? initialDuration : 0
         self.playlistLoader = playlistLoader
         self.initialRestoreOrientationKey = restoreOrientationMode
         self.initialRestoreLocked = restoreScreenLocked
@@ -195,9 +200,16 @@ final class VideoPlayerViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+
+        // Grab 0ms scene/grid poster BEFORE clearing DriveImagePipeline memory cache for 3 GB RAM headroom.
+        let initialPoster = ContinueThumbCache.shared.loadThumbnail(
+            accountId: accountId,
+            fileId: currentVideo.effectiveId
+        ) ?? DriveImagePipeline.shared.cachedThumbnail(for: currentVideo, accountId: accountId)
         DriveImagePipeline.shared.clearMemoryCache(reason: "videoPlayerOpen")
 
         setupVideoContainer()
+        setupPosterImageView()
         setupGestureSurface()
         setupFeedbackOverlays()
         setupDiagnosticsHUDIfEnabled()
@@ -234,7 +246,12 @@ final class VideoPlayerViewController: UIViewController {
         }
         playlistLoader?.loadRemainingPagesIfNeeded()
 
-        loadVideo(currentVideo, startAt: initialStartAt)
+        loadVideo(
+            currentVideo,
+            startAt: initialStartAt,
+            initialDuration: initialDuration,
+            preloadedPoster: initialPoster
+        )
 
         // Apply restored orientation/lock state when launched from cold-start jetsam recovery
         var restoredBaseOrientation: OrientationMode = .free
@@ -280,6 +297,13 @@ final class VideoPlayerViewController: UIViewController {
         stopObservingHardwareVolume()
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        if posterImageView.isHidden || !isEngineLoading {
+            posterImageView.image = nil
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         CATransaction.begin()
@@ -313,6 +337,23 @@ final class VideoPlayerViewController: UIViewController {
             videoContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             videoContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             videoContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private func setupPosterImageView() {
+        posterImageView.translatesAutoresizingMaskIntoConstraints = false
+        posterImageView.contentMode = .scaleAspectFit
+        posterImageView.backgroundColor = .black
+        posterImageView.clipsToBounds = true
+        posterImageView.isUserInteractionEnabled = false
+        posterImageView.alpha = 0
+        posterImageView.isHidden = true
+        view.addSubview(posterImageView)
+        NSLayoutConstraint.activate([
+            posterImageView.topAnchor.constraint(equalTo: view.topAnchor),
+            posterImageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            posterImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            posterImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
     }
 
@@ -798,7 +839,12 @@ final class VideoPlayerViewController: UIViewController {
 
     // MARK: - Video Loading & Episode Switching (Preserves Lock & Orientation)
 
-    private func loadVideo(_ video: DriveItem, startAt: Double) {
+    private func loadVideo(
+        _ video: DriveItem,
+        startAt: Double,
+        initialDuration: Double = 0,
+        preloadedPoster: UIImage? = nil
+    ) {
         currentVideo = video
         titleLabel.text = AppPreferences.decodeDisplayName(video.name)
         isEngineLoading = true
@@ -806,10 +852,16 @@ final class VideoPlayerViewController: UIViewController {
         pendingPauseTarget = nil
         updateCenterPlayButtonIcon()
         updateStatusBanner(nil, showRetry: false)
+        showPosterForCurrentVideo(preloaded: preloadedPoster)
+
+        let resolvedDuration = resolveInitialDuration(for: video, preferredDuration: initialDuration)
         scrubber.reset()
         currentPosition = startAt
-        currentDuration = 0
-        updateTimeLabel(position: startAt, duration: 0)
+        currentDuration = resolvedDuration
+        if resolvedDuration > 0 {
+            scrubber.update(position: startAt, duration: resolvedDuration)
+        }
+        updateTimeLabel(position: startAt, duration: resolvedDuration)
         resetZoom(showToast: false)
 
         hasAppliedFolderTrackPrefs = false
@@ -983,6 +1035,7 @@ final class VideoPlayerViewController: UIViewController {
             guard gen >= activeEngineGeneration else { return }
             activeEngineGeneration = gen
             isEngineLoading = false
+            hidePosterAnimated()
             scrubber.releaseSeekLock()
 
         case .timeChanged(let pos, let dur):
@@ -1489,6 +1542,78 @@ final class VideoPlayerViewController: UIViewController {
         return max(0, value)
     }
 
+    private func resolveInitialDuration(for video: DriveItem, preferredDuration: Double) -> Double {
+        if preferredDuration.isFinite && preferredDuration > 0 {
+            return preferredDuration
+        }
+        if let millis = video.videoMediaMetadata?.durationMillis, millis > 0 {
+            return Double(millis) / 1000.0
+        }
+        return 0
+    }
+
+    private func showPosterForCurrentVideo(preloaded: UIImage?) {
+        posterFallbackTask?.cancel()
+        posterFallbackTask = nil
+
+        let instantImage = preloaded ?? ContinueThumbCache.shared.loadThumbnail(
+            accountId: accountId,
+            fileId: currentVideo.effectiveId
+        )
+        if let image = instantImage {
+            posterImageView.layer.removeAllAnimations()
+            posterImageView.image = image
+            posterImageView.isHidden = false
+            posterImageView.alpha = 1.0
+            return
+        }
+
+        posterImageView.layer.removeAllAnimations()
+        posterImageView.image = nil
+        posterImageView.alpha = 0
+        posterImageView.isHidden = true
+
+        guard currentVideo.thumbnailLink != nil else { return }
+        let targetVideo = currentVideo
+        let targetId = targetVideo.effectiveId
+        let accId = accountId
+        posterFallbackTask = Task(priority: .userInitiated) { [weak self] in
+            let loaded = await DriveImagePipeline.shared.loadThumbnail(for: targetVideo, accountId: accId)
+            guard !Task.isCancelled, let loaded = loaded else { return }
+            await MainActor.run {
+                guard let self = self,
+                      !self.hasShutDown,
+                      self.isEngineLoading,
+                      self.currentVideo.effectiveId == targetId else {
+                    return
+                }
+                self.posterImageView.layer.removeAllAnimations()
+                self.posterImageView.image = loaded
+                self.posterImageView.isHidden = false
+                self.posterImageView.alpha = 1.0
+            }
+        }
+    }
+
+    private func hidePosterAnimated() {
+        posterFallbackTask?.cancel()
+        posterFallbackTask = nil
+        guard !posterImageView.isHidden || posterImageView.image != nil else { return }
+        UIView.animate(
+            withDuration: 0.15,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut],
+            animations: {
+                self.posterImageView.alpha = 0
+            },
+            completion: { [weak self] _ in
+                guard let self = self, self.posterImageView.alpha == 0 else { return }
+                self.posterImageView.isHidden = true
+                self.posterImageView.image = nil
+            }
+        )
+    }
+
     private func cancelTimersAndTasks() {
         diagHUDTimer?.invalidate()
         diagHUDTimer = nil
@@ -1497,6 +1622,8 @@ final class VideoPlayerViewController: UIViewController {
         singleTapWorkItem?.cancel()
         skipWindowWorkItem?.cancel()
         skipCommitWorkItem?.cancel()
+        posterFallbackTask?.cancel()
+        posterFallbackTask = nil
         externalSubTask?.cancel()
         manualSubTask?.cancel()
         playlistLoader?.cancel()
@@ -1509,6 +1636,8 @@ final class VideoPlayerViewController: UIViewController {
         hasShutDown = true
         restoreScreenBrightnessIfAdjusted()
         cancelTimersAndTasks()
+        posterImageView.image = nil
+        posterImageView.isHidden = true
         engine?.shutdown()
         dismiss(animated: true)
     }
@@ -1575,7 +1704,7 @@ final class VideoPlayerViewController: UIViewController {
         guard let prev = playlistLoader?.previousVideo(before: currentVideo) else { return }
         let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: prev.effectiveId)
         let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
-        loadVideo(prev, startAt: startAt)
+        loadVideo(prev, startAt: startAt, initialDuration: saved?.duration ?? 0)
         showToast("Episode sebelumnya")
         scheduleHUDAutoHide()
     }
@@ -1584,7 +1713,7 @@ final class VideoPlayerViewController: UIViewController {
         guard let next = playlistLoader?.nextVideo(after: currentVideo) else { return }
         let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: next.effectiveId)
         let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
-        loadVideo(next, startAt: startAt)
+        loadVideo(next, startAt: startAt, initialDuration: saved?.duration ?? 0)
         showToast("Episode berikutnya")
         scheduleHUDAutoHide()
     }

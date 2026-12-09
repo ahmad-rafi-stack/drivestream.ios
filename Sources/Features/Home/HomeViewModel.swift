@@ -64,6 +64,7 @@ final class HomeViewModel: ObservableObject {
             item: item,
             accountId: account.accountId,
             startAt: session.position,
+            initialDuration: session.duration,
             playlistLoader: playlistLoader,
             restoreOrientationMode: session.orientationMode,
             restoreScreenLocked: session.isScreenLocked
@@ -112,6 +113,7 @@ final class HomeViewModel: ObservableObject {
             item: item,
             accountId: account.accountId,
             startAt: startAt,
+            initialDuration: record.duration,
             playlistLoader: playlistLoader,
             restoreOrientationMode: nil,
             restoreScreenLocked: false
@@ -126,6 +128,7 @@ final class HomeViewModel: ObservableObject {
         item: DriveItem,
         accountId: String,
         startAt: Double,
+        initialDuration: Double = 0,
         playlistLoader: FolderPlaylistLoader?,
         restoreOrientationMode: String?,
         restoreScreenLocked: Bool
@@ -136,6 +139,7 @@ final class HomeViewModel: ObservableObject {
             accountId: accountId,
             renderer: .gpuNext,
             startAt: startAt,
+            initialDuration: initialDuration,
             playlistLoader: playlistLoader,
             restoreOrientationMode: restoreOrientationMode,
             restoreScreenLocked: restoreScreenLocked

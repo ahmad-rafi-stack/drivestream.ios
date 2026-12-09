@@ -489,6 +489,14 @@ final class DriveBrowserViewModel: ObservableObject {
         guard let presenter = Self.topViewController() else { return }
         let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: account.accountId, fileId: item.effectiveId)
         let startAt = (savedRecord?.isWatched == true) ? 0 : (savedRecord?.position ?? 0)
+        let initialDuration: Double
+        if let savedDur = savedRecord?.duration, savedDur.isFinite, savedDur > 0 {
+            initialDuration = savedDur
+        } else if let millis = item.videoMediaMetadata?.durationMillis, millis > 0 {
+            initialDuration = Double(millis) / 1000.0
+        } else {
+            initialDuration = 0
+        }
 
         let sourceItems = isSearching ? (preSearchSnapshot?.items ?? rawLoadedItems) : rawLoadedItems
         let playlistLoader = FolderPlaylistLoader(
@@ -504,6 +512,7 @@ final class DriveBrowserViewModel: ObservableObject {
             accountId: account.accountId,
             renderer: .gpuNext,
             startAt: startAt,
+            initialDuration: initialDuration,
             playlistLoader: playlistLoader
         )
         presenter.present(playerVC, animated: true)
