@@ -57,6 +57,19 @@ struct DriveBrowserView: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    if viewModel.displayMode == .grid {
+                        Button(action: {
+                            Task { await viewModel.refresh() }
+                        }) {
+                            Image(systemName: "arrow.clockwise")
+                                .frame(minWidth: 34, minHeight: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(viewModel.isLoading)
+                        .accessibilityLabel("Muat Ulang Folder")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     sortMenu
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {

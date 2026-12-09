@@ -1090,6 +1090,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
             if fetchMetadataWithRetries() {
                 condition.lock()
                 clearAllCachedBlocksLocked()
+                if fileSize >= 0 && currentOffset > fileSize {
+                    currentOffset = fileSize
+                }
                 condition.unlock()
                 return .retryNow
             }

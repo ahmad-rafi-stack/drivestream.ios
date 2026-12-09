@@ -104,6 +104,13 @@ final class CustomScrubberControl: UIControl {
         updateLayerFrames(animated: false)
     }
 
+    func releaseSeekLock() {
+        guard !isScrubbing else { return }
+        lockReleaseWorkItem?.cancel()
+        lockReleaseWorkItem = nil
+        lockedSeekTarget = nil
+    }
+
     func reset() {
         dragCoalesceTimer?.invalidate()
         dragCoalesceTimer = nil
@@ -202,7 +209,7 @@ final class CustomScrubberControl: UIControl {
             self?.lockedSeekTarget = nil
         }
         lockReleaseWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
     }
 
     // MARK: - Geometry & Rendering

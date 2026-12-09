@@ -351,7 +351,7 @@ final class DriveBrowserViewModel: ObservableObject {
         }
 
         if account.needsReauth {
-            errorMessage = "Akun \(account.email) perlu login ulang di tab Akun."
+            errorMessage = "Akun \(account.email) perlu login ulang di tab Pengaturan."
             items = []
             hasMorePages = false
             isLoading = false

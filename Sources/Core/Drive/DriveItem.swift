@@ -177,7 +177,7 @@ enum DriveAPIError: LocalizedError {
         case .unauthorized:
             return "Sesi token ditolak oleh Google Drive (401)."
         case .needsReauth:
-            return "Akun ini perlu login ulang di tab Akun."
+            return "Akun ini perlu login ulang di tab Pengaturan."
         case .forbidden(let detail):
             return "Akses ditolak Google Drive (403: \(detail))."
         case .notFound:

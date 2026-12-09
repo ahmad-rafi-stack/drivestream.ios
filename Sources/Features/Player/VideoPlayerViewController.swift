@@ -128,7 +128,9 @@ final class VideoPlayerViewController: UIViewController {
 
     // External subtitles
     private var autoLoadedExternalSubIds: Set<String> = []
+    private var inFlightExternalSubIds: Set<String> = []
     private var externalSubTask: Task<Void, Never>?
+    private var manualSubTask: Task<Void, Never>?
 
     private var lifecycleObservers: [NSObjectProtocol] = []
 
@@ -236,17 +238,21 @@ final class VideoPlayerViewController: UIViewController {
         loadVideo(currentVideo, startAt: initialStartAt)
 
         // Apply restored orientation/lock state when launched from cold-start jetsam recovery
+        var restoredBaseOrientation: OrientationMode = .free
         if let restoredOrientation = initialRestoreOrientationKey {
             if restoredOrientation == "landscape" {
+                restoredBaseOrientation = .landscape
                 OrientationLockManager.shared.applyMode(.landscape, viewController: self)
             } else if restoredOrientation.hasPrefix("pinned:"),
                       let raw = Int(restoredOrientation.dropFirst("pinned:".count)),
                       let side = UIInterfaceOrientation(rawValue: raw) {
+                restoredBaseOrientation = (side == .landscapeLeft || side == .landscapeRight) ? .landscape : .free
                 OrientationLockManager.shared.applyMode(.pinned(side), viewController: self)
             }
         }
         if initialRestoreLocked {
             engageScreenLock()
+            orientationModeBeforeLock = restoredBaseOrientation
         }
     }
 
@@ -819,7 +825,11 @@ final class VideoPlayerViewController: UIViewController {
 
         hasAppliedFolderTrackPrefs = false
         autoLoadedExternalSubIds.removeAll()
+        inFlightExternalSubIds.removeAll()
         externalSubTask?.cancel()
+        externalSubTask = nil
+        manualSubTask?.cancel()
+        manualSubTask = nil
         updateEpisodeNavButtons()
 
         ContinueThumbCache.shared.cacheFallbackThumbnailIfMissing(for: video, accountId: accountId)
@@ -850,11 +860,20 @@ final class VideoPlayerViewController: UIViewController {
 
     private func autoDetectExternalSubtitlesForCurrentVideo() {
         guard let loader = playlistLoader else { return }
+        let targetVideoId = currentVideo.effectiveId
         let matches = loader.matchingExternalSubtitles(for: currentVideo)
-        let toLoad = matches.filter { !autoLoadedExternalSubIds.contains($0.effectiveId) }
+        let toLoad = matches.filter {
+            !autoLoadedExternalSubIds.contains($0.effectiveId) &&
+            !inFlightExternalSubIds.contains($0.effectiveId)
+        }
         guard !toLoad.isEmpty else { return }
 
+        for sub in toLoad {
+            inFlightExternalSubIds.insert(sub.effectiveId)
+        }
+
         let accId = accountId
+        externalSubTask?.cancel()
         externalSubTask = Task { [weak self] in
             for subItem in toLoad {
                 guard !Task.isCancelled else { return }
@@ -865,12 +884,19 @@ final class VideoPlayerViewController: UIViewController {
                     )
                     guard !Task.isCancelled else { return }
                     await MainActor.run {
-                        guard let self = self, !self.hasShutDown else { return }
+                        guard let self = self,
+                              !self.hasShutDown,
+                              self.currentVideo.effectiveId == targetVideoId else { return }
+                        self.inFlightExternalSubIds.remove(subItem.effectiveId)
+                        guard !self.autoLoadedExternalSubIds.contains(subItem.effectiveId) else { return }
                         self.autoLoadedExternalSubIds.insert(subItem.effectiveId)
                         self.engine?.addSubtitle(fileURL: localURL)
                         self.showToast("Subtitle eksternal dimuat: \(subItem.name)")
                     }
                 } catch {
+                    await MainActor.run {
+                        self?.inFlightExternalSubIds.remove(subItem.effectiveId)
+                    }
                     DiagnosticLogger.shared.log(
                         .warning,
                         category: "Subtitles",
@@ -882,23 +908,30 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func loadManualExternalSubtitle(_ subItem: DriveItem) {
+        let targetVideoId = currentVideo.effectiveId
         showToast("Mengunduh \(subItem.name)...")
         let accId = accountId
-        Task { [weak self] in
+        manualSubTask?.cancel()
+        manualSubTask = Task { [weak self] in
             do {
                 let localURL = try await ExternalSubtitleManager.shared.downloadSubtitleIfNeeded(
                     accountId: accId,
                     item: subItem
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard let self = self, !self.hasShutDown else { return }
+                    guard let self = self,
+                          !self.hasShutDown,
+                          self.currentVideo.effectiveId == targetVideoId else { return }
                     self.autoLoadedExternalSubIds.insert(subItem.effectiveId)
                     self.engine?.addSubtitle(fileURL: localURL)
                     self.showToast("Subtitle aktif: \(subItem.name)")
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.showToast("Gagal unduh subtitle: \(error.localizedDescription)")
+                    guard let self = self, self.currentVideo.effectiveId == targetVideoId else { return }
+                    self.showToast("Gagal unduh subtitle: \(error.localizedDescription)")
                 }
             }
         }
@@ -962,6 +995,7 @@ final class VideoPlayerViewController: UIViewController {
             guard gen >= activeEngineGeneration else { return }
             activeEngineGeneration = gen
             isEngineLoading = false
+            scrubber.releaseSeekLock()
             updateLoadingVisibility()
 
         case .timeChanged(let pos, let dur):
@@ -1491,6 +1525,7 @@ final class VideoPlayerViewController: UIViewController {
         skipWindowWorkItem?.cancel()
         skipCommitWorkItem?.cancel()
         externalSubTask?.cancel()
+        manualSubTask?.cancel()
         playlistLoader?.cancel()
     }
 
