@@ -2,23 +2,22 @@ import UIKit
 
 /// YouTube-style video scrubber control (PRD §9 & §16 M3):
 /// - Minimum 44 pt vertical touch area with slim 3 pt visual track (expands to 6 pt while dragging)
-/// - Supports direct tap anywhere on the track as well as smooth dragging
-/// - Anti-jumpback state machine: locks thumb to `lockedSeekTarget` until playback catches up (or 1.5s timeout)
-/// - Coalesces drag seeks (max 1 in-flight keyframe seek every 140 ms), fires `exact: true` on release
+/// - Supports direct tap anywhere on the track as well as smooth 60fps dragging with floating time capsule
+/// - Clean Scrub (Seek on Release): avoids mid-drag network Range thrashing & audio stutter; commits 1 exact seek on release
+/// - Anti-jumpback state machine: locks thumb to `lockedSeekTarget` until playback catches up (or 3.5s timeout)
 final class CustomScrubberControl: UIControl {
-    var onScrubStateChanged: ((Bool) -> Void)?
-    var onPreviewTimeChanged: ((Double) -> Void)?
-    var onSeekRequested: ((Double, Bool) -> Void)?
+    var onScrubBegan: (() -> Void)?
+    var onPreviewChanged: ((Double, CGFloat) -> Void)?
+    var onScrubEnded: ((Double) -> Void)?
+    var onScrubCancelled: (() -> Void)?
 
     private(set) var duration: Double = 0
     private(set) var currentTime: Double = 0
     private(set) var isScrubbing: Bool = false
 
+    private var preScrubTime: Double = 0
     private var lockedSeekTarget: Double?
     private var lockReleaseWorkItem: DispatchWorkItem?
-    private var lastKeyframeSeekSentAt: TimeInterval = 0
-    private var pendingDragTarget: Double?
-    private var dragCoalesceTimer: Timer?
 
     private let trackBackgroundLayer = CALayer()
     private let progressLayer = CALayer()
@@ -44,7 +43,6 @@ final class CustomScrubberControl: UIControl {
     }
 
     deinit {
-        dragCoalesceTimer?.invalidate()
         lockReleaseWorkItem?.cancel()
     }
 
@@ -111,34 +109,41 @@ final class CustomScrubberControl: UIControl {
         lockedSeekTarget = nil
     }
 
+    func cancelActiveScrub() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        lockedSeekTarget = nil
+        lockReleaseWorkItem?.cancel()
+        lockReleaseWorkItem = nil
+        currentTime = preScrubTime
+        updateLayerFrames(animated: true)
+        onScrubCancelled?()
+    }
+
     func reset() {
-        dragCoalesceTimer?.invalidate()
-        dragCoalesceTimer = nil
         lockReleaseWorkItem?.cancel()
         lockReleaseWorkItem = nil
         lockedSeekTarget = nil
-        pendingDragTarget = nil
         isScrubbing = false
+        preScrubTime = 0
         duration = 0
         currentTime = 0
         updateLayerFrames(animated: false)
     }
 
-    // MARK: - Touch Tracking (Supports Direct Tap & Drag)
+    // MARK: - Touch Tracking (Supports Direct Tap & 60fps Drag)
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         guard duration > 0 else { return false }
+        preScrubTime = currentTime
         isScrubbing = true
-        onScrubStateChanged?(true)
+        onScrubBegan?()
 
         let target = timeForTouch(touch)
         currentTime = target
         lockedSeekTarget = target
-        onPreviewTimeChanged?(target)
         updateLayerFrames(animated: true)
-
-        // Dispatch initial keyframe seek for immediate responsiveness
-        dispatchThrottledDragSeek(target)
+        onPreviewChanged?(target, thumbCenterX(for: target))
         return true
     }
 
@@ -147,61 +152,29 @@ final class CustomScrubberControl: UIControl {
         let target = timeForTouch(touch)
         currentTime = target
         lockedSeekTarget = target
-        onPreviewTimeChanged?(target)
         updateLayerFrames(animated: false)
-        dispatchThrottledDragSeek(target)
+        onPreviewChanged?(target, thumbCenterX(for: target))
         return true
     }
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-        finishScrubbing(with: touch)
-    }
-
-    override func cancelTracking(with event: UIEvent?) {
-        finishScrubbing(with: nil)
-    }
-
-    private func finishScrubbing(with touch: UITouch?) {
         guard isScrubbing else { return }
-        dragCoalesceTimer?.invalidate()
-        dragCoalesceTimer = nil
-        pendingDragTarget = nil
-
         let finalTarget = touch.map { timeForTouch($0) } ?? currentTime
         currentTime = finalTarget
         lockedSeekTarget = finalTarget
         isScrubbing = false
 
-        onPreviewTimeChanged?(finalTarget)
-        onSeekRequested?(finalTarget, true) // Exact seek on release
-        onScrubStateChanged?(false)
+        onPreviewChanged?(finalTarget, thumbCenterX(for: finalTarget))
+        onScrubEnded?(finalTarget)
         scheduleLockReleaseTimeout()
         updateLayerFrames(animated: true)
     }
 
-    // MARK: - Seek Throttling & Lock Timeout
-
-    private func dispatchThrottledDragSeek(_ target: Double) {
-        let now = CACurrentMediaTime()
-        if now - lastKeyframeSeekSentAt >= 0.14 {
-            lastKeyframeSeekSentAt = now
-            pendingDragTarget = nil
-            onSeekRequested?(target, false) // Keyframe seek while dragging
-        } else {
-            pendingDragTarget = target
-            if dragCoalesceTimer == nil {
-                dragCoalesceTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: false) { [weak self] _ in
-                    guard let self = self else { return }
-                    self.dragCoalesceTimer = nil
-                    if self.isScrubbing, let latest = self.pendingDragTarget {
-                        self.pendingDragTarget = nil
-                        self.lastKeyframeSeekSentAt = CACurrentMediaTime()
-                        self.onSeekRequested?(latest, false)
-                    }
-                }
-            }
-        }
+    override func cancelTracking(with event: UIEvent?) {
+        cancelActiveScrub()
     }
+
+    // MARK: - Lock Timeout
 
     private func scheduleLockReleaseTimeout() {
         lockReleaseWorkItem?.cancel()
@@ -225,6 +198,18 @@ final class CustomScrubberControl: UIControl {
     private func clampTime(_ value: Double) -> Double {
         guard duration > 0 else { return 0 }
         return max(0, min(duration, value))
+    }
+
+    private func thumbCenterX(for time: Double) -> CGFloat {
+        let horizontalPadding: CGFloat = 8.0
+        let trackWidth = max(1.0, bounds.width - horizontalPadding * 2)
+        let progress: CGFloat
+        if duration > 0 {
+            progress = CGFloat(max(0.0, min(1.0, time / duration)))
+        } else {
+            progress = 0
+        }
+        return horizontalPadding + trackWidth * progress
     }
 
     private func updateLayerFrames(animated: Bool) {

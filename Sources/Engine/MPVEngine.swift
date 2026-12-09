@@ -150,6 +150,7 @@ final class MPVEngine: PlayerEngine {
     func setPaused(_ paused: Bool) {
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown else { return }
+            self.isScrubbing = false
             self.userIntentIsPlaying = !paused
             self.telemetry.isPaused = paused
             self.emitEvent(.pauseChanged(paused))
@@ -294,9 +295,54 @@ final class MPVEngine: PlayerEngine {
         }
     }
 
-    func setScrubbing(_ scrubbing: Bool) {
+    func beginScrubbing() {
         commandQueue.async { [weak self] in
-            self?.isScrubbing = scrubbing
+            guard let self = self, !self.isShutDown else { return }
+            guard !self.isScrubbing else { return }
+            self.isScrubbing = true
+            // Temporarily pause mpv while dragging so 0 audio stutter leaks, without altering userIntentIsPlaying.
+            if let handle = self.mpvHandle {
+                self.setPropertyFlagAsync(handle, "pause", true)
+            }
+        }
+    }
+
+    func endScrubbing(seekTo seconds: Double) {
+        let clamped = max(0, seconds)
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            let wasScrubbing = self.isScrubbing
+            self.isScrubbing = false
+            guard let handle = self.mpvHandle else { return }
+
+            self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), "absolute+exact"])
+            if self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
+                self.savedPosition = clamped
+            }
+            if wasScrubbing && self.lifecycleState != .background {
+                let targetPaused = !self.userIntentIsPlaying
+                self.setPropertyFlagAsync(handle, "pause", targetPaused)
+                if !targetPaused && self.activeResizeCropNudge {
+                    self.activeResizeCropNudge = false
+                    self.setPropertyStringAsync(handle, "video-crop", "")
+                }
+            }
+        }
+    }
+
+    func cancelScrubbing() {
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            guard self.isScrubbing else { return }
+            self.isScrubbing = false
+            if let handle = self.mpvHandle, self.lifecycleState != .background {
+                let targetPaused = !self.userIntentIsPlaying
+                self.setPropertyFlagAsync(handle, "pause", targetPaused)
+                if !targetPaused && self.activeResizeCropNudge {
+                    self.activeResizeCropNudge = false
+                    self.setPropertyStringAsync(handle, "video-crop", "")
+                }
+            }
         }
     }
 
@@ -471,6 +517,7 @@ final class MPVEngine: PlayerEngine {
             guard self.lifecycleState == .ready || self.lifecycleState == .loading else { return }
             self.pauseThumbWorkItem?.cancel()
             self.pauseThumbWorkItem = nil
+            self.isScrubbing = false
             // Preserve userIntentIsPlaying BEFORE pausing for resignActive
             self.persistProgressIfAllowed(sync: false)
             self.setPropertyFlagAsync(handle, "pause", true)
@@ -507,6 +554,7 @@ final class MPVEngine: PlayerEngine {
 
             self.pauseThumbWorkItem?.cancel()
             self.pauseThumbWorkItem = nil
+            self.isScrubbing = false
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.persistProgressIfAllowed(sync: true)
             self.setLifecycleStateOnCommandQueue(.background)
@@ -1015,7 +1063,10 @@ final class MPVEngine: PlayerEngine {
         case "pause":
             if let paused = flagVal {
                 telemetry.isPaused = paused
-                emitEvent(.pauseChanged(paused))
+                // Suppress temporary pauseChanged UI flicker while actively dragging the scrubber.
+                if !isScrubbing {
+                    emitEvent(.pauseChanged(paused))
+                }
                 emitTelemetry(force: true)
             }
 
@@ -1095,6 +1146,7 @@ final class MPVEngine: PlayerEngine {
         cancelRecoveryWatchdogOnCommandQueue()
         pauseThumbWorkItem?.cancel()
         pauseThumbWorkItem = nil
+        isScrubbing = false
         resizeDebounceWorkItem?.cancel()
         resizeDebounceWorkItem = nil
         resizeVerifyWorkItem?.cancel()
@@ -1275,6 +1327,7 @@ final class MPVEngine: PlayerEngine {
             guard !self.isShutDown else { return }
             self.pauseThumbWorkItem?.cancel()
             self.pauseThumbWorkItem = nil
+            self.isScrubbing = false
 
             // Capture final watched frame asynchronously on background commandQueue before tearing down mpv
             self.captureCurrentFrameThumbnailOnCommandQueue(minIntervalSeconds: 0.0)

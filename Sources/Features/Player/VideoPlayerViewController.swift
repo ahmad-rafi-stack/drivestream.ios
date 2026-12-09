@@ -69,6 +69,8 @@ final class VideoPlayerViewController: UIViewController {
 
     // Bottom bar controls
     private let scrubber = CustomScrubberControl()
+    private let scrubTimePill = UILabel()
+    private var scrubTimePillCenterXConstraint: NSLayoutConstraint!
     private let timeLabel = UILabel()
     private let muteButton = UIButton(type: .system)
     private let prevButton = UIButton(type: .system)
@@ -704,22 +706,43 @@ final class VideoPlayerViewController: UIViewController {
         bottomBar.layer.insertSublayer(bottomGradientLayer, at: 0)
 
         scrubber.translatesAutoresizingMaskIntoConstraints = false
-        scrubber.onScrubStateChanged = { [weak self] scrubbing in
+        scrubber.onScrubBegan = { [weak self] in
             guard let self = self else { return }
-            self.engine?.setScrubbing(scrubbing)
-            if scrubbing {
-                self.cancelHUDAutoHide()
-            } else {
-                self.scheduleHUDAutoHide()
-            }
+            self.cancelHUDAutoHide()
+            self.engine?.beginScrubbing()
+            self.setScrubTimePillVisible(true)
         }
-        scrubber.onPreviewTimeChanged = { [weak self] previewTime in
+        scrubber.onPreviewChanged = { [weak self] previewTime, thumbCenterX in
             guard let self = self else { return }
             self.updateTimeLabel(position: previewTime, duration: self.currentDuration)
+            self.updateScrubTimePill(time: previewTime, thumbCenterXInScrubber: thumbCenterX)
         }
-        scrubber.onSeekRequested = { [weak self] target, exact in
-            self?.engine?.seek(to: target, exact: exact)
+        scrubber.onScrubEnded = { [weak self] finalTarget in
+            guard let self = self else { return }
+            self.setScrubTimePillVisible(false)
+            self.engine?.endScrubbing(seekTo: finalTarget)
+            self.scheduleHUDAutoHide()
         }
+        scrubber.onScrubCancelled = { [weak self] in
+            guard let self = self else { return }
+            self.setScrubTimePillVisible(false)
+            self.updateTimeLabel(position: self.currentPosition, duration: self.currentDuration)
+            self.engine?.cancelScrubbing()
+            self.scheduleHUDAutoHide()
+        }
+
+        scrubTimePill.translatesAutoresizingMaskIntoConstraints = false
+        scrubTimePill.textColor = .white
+        scrubTimePill.font = .monospacedDigitSystemFont(ofSize: 14, weight: .bold)
+        scrubTimePill.textAlignment = .center
+        scrubTimePill.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+        scrubTimePill.layer.cornerRadius = 13
+        scrubTimePill.layer.borderWidth = 0.5
+        scrubTimePill.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        scrubTimePill.clipsToBounds = true
+        scrubTimePill.alpha = 0
+        scrubTimePill.isUserInteractionEnabled = false
+        hudContainer.addSubview(scrubTimePill)
 
         timeLabel.text = "00:00 / 00:00"
         timeLabel.textColor = .white
@@ -748,12 +771,21 @@ final class VideoPlayerViewController: UIViewController {
         bottomStack.spacing = 0
         bottomBar.addSubview(bottomStack)
 
+        scrubTimePillCenterXConstraint = scrubTimePill.centerXAnchor.constraint(
+            equalTo: hudContainer.leadingAnchor,
+            constant: 60
+        )
+
         NSLayoutConstraint.activate([
             bottomBar.bottomAnchor.constraint(equalTo: hudContainer.bottomAnchor),
             bottomBar.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor),
 
             scrubber.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+            scrubTimePill.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -8),
+            scrubTimePill.heightAnchor.constraint(equalToConstant: 26),
+            scrubTimePillCenterXConstraint,
 
             bottomStack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 10),
             bottomStack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -6),
@@ -775,6 +807,10 @@ final class VideoPlayerViewController: UIViewController {
     private func engageScreenLock() {
         guard !isScreenLocked else { return }
         isScreenLocked = true
+
+        // Cancel any active scrubber drag cleanly so mpv never stays paused under screen lock
+        scrubber.cancelActiveScrub()
+        setScrubTimePillVisible(false, animated: false)
 
         // End any active 2x hold cleanly
         if isHolding2x {
@@ -855,6 +891,7 @@ final class VideoPlayerViewController: UIViewController {
         showPosterForCurrentVideo(preloaded: preloadedPoster)
 
         let resolvedDuration = resolveInitialDuration(for: video, preferredDuration: initialDuration)
+        setScrubTimePillVisible(false, animated: false)
         scrubber.reset()
         currentPosition = startAt
         currentDuration = resolvedDuration
@@ -984,6 +1021,8 @@ final class VideoPlayerViewController: UIViewController {
         let nc = NotificationCenter.default
         lifecycleObservers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.scrubber.cancelActiveScrub()
+                self?.setScrubTimePillVisible(false, animated: false)
                 self?.syncEngineUIState()
                 self?.engine?.handleWillResignActive()
             },
@@ -1529,6 +1568,36 @@ final class VideoPlayerViewController: UIViewController {
         }
     }
 
+    private func updateScrubTimePill(time: Double, thumbCenterXInScrubber: CGFloat) {
+        let text = "   \(AppPreferences.formatClock(time))   "
+        if scrubTimePill.text != text {
+            scrubTimePill.text = text
+        }
+        let pillHalfWidth = max(32.0, scrubTimePill.intrinsicContentSize.width * 0.5)
+        let convertedX = scrubber.convert(CGPoint(x: thumbCenterXInScrubber, y: 0), to: hudContainer).x
+        let safeInsets = view.safeAreaInsets
+        let minX = safeInsets.left + pillHalfWidth + 10.0
+        let maxX = max(minX, hudContainer.bounds.width - safeInsets.right - pillHalfWidth - 10.0)
+        scrubTimePillCenterXConstraint.constant = max(minX, min(maxX, convertedX))
+    }
+
+    private func setScrubTimePillVisible(_ visible: Bool, animated: Bool = true) {
+        let apply = {
+            self.scrubTimePill.alpha = visible ? 1.0 : 0.0
+        }
+        if animated {
+            UIView.animate(
+                withDuration: visible ? 0.12 : 0.16,
+                delay: 0,
+                options: [.beginFromCurrentState, visible ? .curveEaseOut : .curveEaseIn],
+                animations: apply
+            )
+        } else {
+            scrubTimePill.layer.removeAllAnimations()
+            apply()
+        }
+    }
+
     private func updateTimeLabel(position: Double, duration: Double) {
         let safeDur = max(0, duration)
         let safePos = max(0, safeDur > 0 ? min(position, safeDur) : position)
@@ -1635,6 +1704,7 @@ final class VideoPlayerViewController: UIViewController {
         guard !hasShutDown else { return }
         hasShutDown = true
         restoreScreenBrightnessIfAdjusted()
+        setScrubTimePillVisible(false, animated: false)
         cancelTimersAndTasks()
         posterImageView.image = nil
         posterImageView.isHidden = true
