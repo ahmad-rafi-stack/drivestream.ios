@@ -131,11 +131,13 @@ final class VideoPlayerViewController: UIViewController {
     private var isHolding2x = false
     private var speedBefore2xHold: Double = 1.0
 
-    private var zoomScale: Double = 1.0
-    private var pinchStartScale: Double = 1.0
-    private var panX: Double = 0.0
-    private var panY: Double = 0.0
-    private var lastZoomDispatchAt: TimeInterval = 0
+    private var zoomScale: CGFloat = 1.0
+    private var pinchStartScale: CGFloat = 1.0
+    private var pinchStartPan: CGPoint = .zero
+    private var pinchStartLocation: CGPoint = .zero
+    private var panOffsetX: CGFloat = 0.0
+    private var panOffsetY: CGFloat = 0.0
+    private var isPinching: Bool = false
 
     // External subtitles
     private var autoLoadedExternalSubIds: Set<String> = []
@@ -209,6 +211,7 @@ final class VideoPlayerViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        view.clipsToBounds = true
 
         // Grab 0ms scene/grid poster BEFORE clearing DriveImagePipeline memory cache for 3 GB RAM headroom.
         let initialPoster = ContinueThumbCache.shared.loadThumbnail(
@@ -351,8 +354,13 @@ final class VideoPlayerViewController: UIViewController {
         }
 
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            self?.view.layoutIfNeeded()
-            self?.currentMetalView?.syncDrawableSize(
+            guard let self = self else { return }
+            self.view.layoutIfNeeded()
+            if self.zoomScale > 1.01 {
+                self.clampPan(for: size)
+                self.applyVideoTransform(animated: false)
+            }
+            self.currentMetalView?.syncDrawableSize(
                 reason: "VideoPlayerVC.viewWillTransition.alongside",
                 immediate: true
             )
@@ -1261,7 +1269,7 @@ final class VideoPlayerViewController: UIViewController {
             singleTapWorkItem = nil
             lastTapSide = nil
             lastTapTime = 0
-            resetZoom(showToast: true)
+            resetZoom(showToast: true, animated: true)
             return
         }
 
@@ -1350,27 +1358,40 @@ final class VideoPlayerViewController: UIViewController {
         guard !isScreenLocked else { return }
         switch gesture.state {
         case .began:
+            isPinching = true
             pinchStartScale = zoomScale
+            pinchStartPan = CGPoint(x: panOffsetX, y: panOffsetY)
+            pinchStartLocation = gesture.location(in: gestureSurface)
 
         case .changed:
-            let newScale = max(1.0, min(4.0, pinchStartScale * Double(gesture.scale)))
+            let newScale = max(1.0, min(4.0, pinchStartScale * gesture.scale))
             zoomScale = newScale
             if zoomScale <= 1.01 {
                 zoomScale = 1.0
-                panX = 0
-                panY = 0
+                panOffsetX = 0
+                panOffsetY = 0
             } else {
-                clampPan()
+                let center = CGPoint(x: gestureSurface.bounds.midX, y: gestureSurface.bounds.midY)
+                let currentLoc = gesture.location(in: gestureSurface)
+                let dx0 = pinchStartLocation.x - center.x
+                let dy0 = pinchStartLocation.y - center.y
+                let dx1 = currentLoc.x - center.x
+                let dy1 = currentLoc.y - center.y
+                let scaleRatio = newScale / max(1.0, pinchStartScale)
+                panOffsetX = dx1 - (dx0 - pinchStartPan.x) * scaleRatio
+                panOffsetY = dy1 - (dy0 - pinchStartPan.y) * scaleRatio
+                clampPan(for: gestureSurface.bounds.size)
             }
-            dispatchZoomUpdate(force: false)
+            applyVideoTransform(animated: false)
 
-        case .ended, .cancelled:
+        case .ended, .cancelled, .failed:
+            isPinching = false
             if zoomScale <= 1.02 {
-                resetZoom(showToast: false)
+                resetZoom(showToast: false, animated: true)
             } else {
-                clampPan()
-                dispatchZoomUpdate(force: true)
-                showToast(String(format: "Zoom %.1fx", zoomScale))
+                clampPan(for: gestureSurface.bounds.size)
+                applyVideoTransform(animated: false)
+                showToast(String(format: "Zoom %.1fx", Double(zoomScale)))
             }
 
         default:
@@ -1379,7 +1400,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handleZoomPan(_ gesture: UIPanGestureRecognizer) {
-        guard !isScreenLocked, zoomScale > 1.01 else { return }
+        guard !isScreenLocked, !isPinching, zoomScale > 1.01 else { return }
         switch gesture.state {
         case .began:
             gesture.setTranslation(.zero, in: gestureSurface)
@@ -1387,18 +1408,14 @@ final class VideoPlayerViewController: UIViewController {
         case .changed:
             let delta = gesture.translation(in: gestureSurface)
             gesture.setTranslation(.zero, in: gestureSurface)
-
-            let w = max(1.0, Double(gestureSurface.bounds.width))
-            let h = max(1.0, Double(gestureSurface.bounds.height))
-            // mpv `video-pan-x/y` shifts image by `pan * scaledVideoDimension` in finger direction
-            panX += Double(delta.x) / (w * zoomScale)
-            panY += Double(delta.y) / (h * zoomScale)
-            clampPan()
-            dispatchZoomUpdate(force: false)
+            panOffsetX += delta.x
+            panOffsetY += delta.y
+            clampPan(for: gestureSurface.bounds.size)
+            applyVideoTransform(animated: false)
 
         case .ended, .cancelled:
-            clampPan()
-            dispatchZoomUpdate(force: true)
+            clampPan(for: gestureSurface.bounds.size)
+            applyVideoTransform(animated: false)
 
         default:
             break
@@ -1551,31 +1568,42 @@ final class VideoPlayerViewController: UIViewController {
         engine?.setMuted(isMuted)
         engine?.setSpeed(playbackSpeed)
         engine?.setFill(isFillMode)
-        if zoomScale > 1.01 {
-            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+    }
+
+    private func clampPan(for size: CGSize) {
+        let maxPanX = max(0.0, size.width * (zoomScale - 1.0) * 0.5)
+        let maxPanY = max(0.0, size.height * (zoomScale - 1.0) * 0.5)
+        panOffsetX = max(-maxPanX, min(maxPanX, panOffsetX))
+        panOffsetY = max(-maxPanY, min(maxPanY, panOffsetY))
+    }
+
+    private func applyVideoTransform(animated: Bool) {
+        let transform: CGAffineTransform
+        if zoomScale <= 1.001 && abs(panOffsetX) < 0.5 && abs(panOffsetY) < 0.5 {
+            transform = .identity
+        } else {
+            transform = CGAffineTransform(translationX: panOffsetX, y: panOffsetY)
+                .scaledBy(x: zoomScale, y: zoomScale)
+        }
+        if animated {
+            UIView.animate(
+                withDuration: 0.20,
+                delay: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]
+            ) {
+                self.videoContainerView.transform = transform
+            }
+        } else {
+            videoContainerView.layer.removeAnimation(forKey: "transform")
+            videoContainerView.transform = transform
         }
     }
 
-    private func clampPan() {
-        let maxOffset = max(0.0, 0.5 * (zoomScale - 1.0) / zoomScale)
-        panX = max(-maxOffset, min(maxOffset, panX))
-        panY = max(-maxOffset, min(maxOffset, panY))
-    }
-
-    private func dispatchZoomUpdate(force: Bool) {
-        let now = CACurrentMediaTime()
-        if !force && (now - lastZoomDispatchAt) < 0.016 {
-            return
-        }
-        lastZoomDispatchAt = now
-        engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
-    }
-
-    private func resetZoom(showToast: Bool) {
+    private func resetZoom(showToast: Bool, animated: Bool = false) {
         zoomScale = 1.0
-        panX = 0.0
-        panY = 0.0
-        dispatchZoomUpdate(force: true)
+        panOffsetX = 0.0
+        panOffsetY = 0.0
+        applyVideoTransform(animated: animated)
         if showToast {
             self.showToast("Zoom 1.0x")
         }
