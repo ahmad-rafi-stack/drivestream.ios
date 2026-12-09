@@ -84,6 +84,7 @@ final class VideoPlayerViewController: UIViewController {
     private var currentPosition: Double = 0
     private var currentDuration: Double = 0
     private var isEngineLoading = true
+    private var activeEngineGeneration: Int = 0
 
     private var isScreenLocked = false
     private var orientationModeBeforeLock: OrientationMode = .free
@@ -935,10 +936,14 @@ final class VideoPlayerViewController: UIViewController {
                 updateStatusBanner("Pemutaran gagal", showRetry: true)
             }
 
-        case .fileLoaded:
+        case .fileLoaded(let gen):
+            guard gen >= activeEngineGeneration else { return }
+            activeEngineGeneration = gen
             autoDetectExternalSubtitlesForCurrentVideo()
 
-        case .playbackRestart:
+        case .playbackRestart(let gen):
+            guard gen >= activeEngineGeneration else { return }
+            activeEngineGeneration = gen
             isEngineLoading = false
             updateLoadingVisibility()
 

@@ -31,12 +31,21 @@ final class MPVEngine: PlayerEngine {
     private let eventQueue = DispatchQueue(label: "com.rafi.drivestream.mpv.event", qos: .userInitiated)
     private let stateLock = NSLock()
 
+    private static let loadfileReplyTagBase: UInt64 = 0x4C4F_4144_0000_0000
+
+    private struct EventStreamTracker {
+        var entryIdToGeneration: [Int64: Int] = [:]
+        var activeEntryId: Int64?
+        var activeGeneration: Int?
+    }
+
     // Core mpv state (mutated on commandQueue / synchronized with stateLock)
     private var mpvHandle: OpaquePointer?
     private var streamBridge: MPVStreamBridge?
     private var eventLoopGroup: DispatchGroup?
     private var stopEventLoopFlag: Bool = false
     private var isShutDown: Bool = false
+    private var latestEnqueuedGeneration: Int = 0
     private var knownFileSizesByURI: [String: Int64] = [:]
 
     // Lifecycle & recovery state (§6)
@@ -123,9 +132,17 @@ final class MPVEngine: PlayerEngine {
     // MARK: - PlayerEngine Protocol
 
     func load(_ item: MediaRef, startAt: Double, paused: Bool) {
+        let targetGen = nextEnqueuedGeneration()
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown else { return }
-            self.loadOnCommandQueue(item, startAt: max(0, startAt), paused: paused, resetRecoveryCounter: true)
+            guard targetGen == self.currentLatestGeneration() else { return }
+            self.loadOnCommandQueue(
+                item,
+                startAt: max(0, startAt),
+                paused: paused,
+                resetRecoveryCounter: true,
+                preassignedGeneration: targetGen
+            )
         }
     }
 
@@ -628,6 +645,7 @@ final class MPVEngine: PlayerEngine {
         group.enter()
         eventQueue.async { [weak self] in
             defer { group.leave() }
+            var tracker = EventStreamTracker()
             while true {
                 guard let self = self else { break }
                 self.stateLock.lock()
@@ -643,12 +661,16 @@ final class MPVEngine: PlayerEngine {
                 if event.event_id == MPV_EVENT_SHUTDOWN {
                     break
                 }
-                self.handleMPVEventOnEventQueue(event, handle: handle)
+                self.handleMPVEventOnEventQueue(event, handle: handle, tracker: &tracker)
             }
         }
     }
 
-    private func handleMPVEventOnEventQueue(_ event: mpv_event, handle: OpaquePointer) {
+    private func handleMPVEventOnEventQueue(
+        _ event: mpv_event,
+        handle: OpaquePointer,
+        tracker: inout EventStreamTracker
+    ) {
         switch event.event_id {
         case MPV_EVENT_LOG_MESSAGE:
             if let raw = event.data {
@@ -659,19 +681,43 @@ final class MPVEngine: PlayerEngine {
                 DiagnosticLogger.shared.logMPV(prefix: prefix, level: level, text: text)
             }
 
+        case MPV_EVENT_COMMAND_REPLY:
+            if event.reply_userdata >= Self.loadfileReplyTagBase {
+                let replyGen = Int(event.reply_userdata - Self.loadfileReplyTagBase)
+                if event.error >= 0,
+                   let raw = event.data,
+                   let entryId = Self.extractPlaylistEntryId(from: raw.assumingMemoryBound(to: mpv_event_command.self).pointee.result) {
+                    tracker.entryIdToGeneration[entryId] = replyGen
+                    if tracker.activeEntryId == entryId {
+                        tracker.activeGeneration = replyGen
+                    }
+                }
+            }
+
+        case MPV_EVENT_START_FILE:
+            if let raw = event.data {
+                let startFile = raw.assumingMemoryBound(to: mpv_event_start_file.self).pointee
+                let entryId = startFile.playlist_entry_id
+                tracker.activeEntryId = entryId
+                tracker.activeGeneration = tracker.entryIdToGeneration[entryId]
+            }
+
         case MPV_EVENT_FILE_LOADED:
+            let attributedGen = tracker.activeGeneration
             commandQueue.async { [weak self] in
                 guard let self = self, !self.isShutDown else { return }
-                let gen = self.generation
+                guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 self.hasFileLoadedForGeneration = true
-                DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPV_EVENT_FILE_LOADED (gen=\(gen))")
+                DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPV_EVENT_FILE_LOADED (gen=\(eventGen))")
                 self.refreshTrackListOnCommandQueue()
-                self.emitEvent(.fileLoaded(generation: gen))
+                self.emitEvent(.fileLoaded(generation: eventGen), forGeneration: eventGen)
             }
 
         case MPV_EVENT_VIDEO_RECONFIG:
+            let attributedGen = tracker.activeGeneration
             commandQueue.async { [weak self] in
                 guard let self = self, !self.isShutDown, let h = self.mpvHandle else { return }
+                guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 let osdW = Self.getPropertyString(h, "osd-width") ?? "?"
                 let osdH = Self.getPropertyString(h, "osd-height") ?? "?"
                 DiagnosticLogger.shared.log(
@@ -688,9 +734,10 @@ final class MPVEngine: PlayerEngine {
             }
 
         case MPV_EVENT_PLAYBACK_RESTART:
+            let attributedGen = tracker.activeGeneration
             commandQueue.async { [weak self] in
                 guard let self = self, !self.isShutDown else { return }
-                let gen = self.generation
+                guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 self.hasPlaybackRestartForGeneration = true
                 self.hasAttemptedRecreateOnRecovery = false
                 self.cancelRecoveryWatchdogOnCommandQueue()
@@ -707,18 +754,20 @@ final class MPVEngine: PlayerEngine {
                 DiagnosticLogger.shared.log(
                     .info,
                     category: "MPVEngine",
-                    "MPV_EVENT_PLAYBACK_RESTART (gen=\(gen)) | vo=\(self.telemetry.vo) hwdec=\(self.telemetry.hwdecCurrent) audio=\(session.category.rawValue)/\(session.mode.rawValue)"
+                    "MPV_EVENT_PLAYBACK_RESTART (gen=\(eventGen)) | vo=\(self.telemetry.vo) hwdec=\(self.telemetry.hwdecCurrent) audio=\(session.category.rawValue)/\(session.mode.rawValue)"
                 )
 
                 self.emitTelemetry(force: true)
-                self.emitEvent(.playbackRestart(generation: gen))
+                self.emitEvent(.playbackRestart(generation: eventGen), forGeneration: eventGen)
             }
 
         case MPV_EVENT_END_FILE:
             var reasonStr = "unknown"
             var errMsg: String? = nil
+            var endedEntryId: Int64 = 0
             if let raw = event.data {
                 let endFile = raw.assumingMemoryBound(to: mpv_event_end_file.self).pointee
+                endedEntryId = endFile.playlist_entry_id
                 switch endFile.reason {
                 case MPV_END_FILE_REASON_EOF:
                     reasonStr = "eof"
@@ -735,20 +784,27 @@ final class MPVEngine: PlayerEngine {
                     reasonStr = "other(\(endFile.reason.rawValue))"
                 }
             }
+            let attributedGen = tracker.entryIdToGeneration.removeValue(forKey: endedEntryId)
+                ?? (tracker.activeEntryId == endedEntryId ? tracker.activeGeneration : nil)
+            if tracker.activeEntryId == endedEntryId {
+                tracker.activeEntryId = nil
+                tracker.activeGeneration = nil
+            }
             commandQueue.async { [weak self] in
                 guard let self = self, !self.isShutDown else { return }
+                guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 DiagnosticLogger.shared.log(
                     errMsg != nil ? .error : .info,
                     category: "MPVEngine",
-                    "MPV_EVENT_END_FILE reason=\(reasonStr) err=\(errMsg ?? "none")"
+                    "MPV_EVENT_END_FILE (gen=\(eventGen)) reason=\(reasonStr) err=\(errMsg ?? "none")"
                 )
                 if let errMsg = errMsg {
                     self.persistProgressIfAllowed(sync: false)
                     self.setLifecycleStateOnCommandQueue(.failed)
                     self.emitStatus("Playback gagal: \(errMsg)")
-                    self.emitEvent(.error("Playback error: \(errMsg)"))
+                    self.emitEvent(.error("Playback error: \(errMsg)"), forGeneration: eventGen)
                 }
-                self.emitEvent(.ended(reason: reasonStr, errorMessage: errMsg))
+                self.emitEvent(.ended(reason: reasonStr, errorMessage: errMsg), forGeneration: eventGen)
             }
 
         case MPV_EVENT_PROPERTY_CHANGE:
@@ -779,9 +835,11 @@ final class MPVEngine: PlayerEngine {
                 }
             }
 
+            let attributedGen = tracker.activeGeneration
             commandQueue.async { [weak self] in
                 self?.applyObservedPropertyOnCommandQueue(
                     name: propName,
+                    attributedGeneration: attributedGen,
                     doubleVal: doubleVal,
                     int64Val: int64Val,
                     flagVal: flagVal,
@@ -796,12 +854,21 @@ final class MPVEngine: PlayerEngine {
 
     private func applyObservedPropertyOnCommandQueue(
         name: String,
+        attributedGeneration: Int?,
         doubleVal: Double?,
         int64Val: Int64?,
         flagVal: Bool?,
         stringVal: String?
     ) {
         guard !isShutDown else { return }
+
+        // Global player properties (not scoped to a single playlist entry) always pass through.
+        let isGlobalProperty = (name == "pause" || name == "mute" || name == "speed")
+        if !isGlobalProperty {
+            guard let eventGen = attributedGeneration, eventGen == generation else {
+                return
+            }
+        }
 
         switch name {
         case "time-pos":
@@ -817,7 +884,7 @@ final class MPVEngine: PlayerEngine {
                         persistProgressIfAllowed(sync: false)
                     }
                 }
-                emitEvent(.timeChanged(position: pos, duration: telemetry.duration))
+                emitEvent(.timeChanged(position: pos, duration: telemetry.duration), forGeneration: generation)
                 emitTelemetry(force: false)
             }
 
@@ -825,7 +892,7 @@ final class MPVEngine: PlayerEngine {
             if let dur = doubleVal, dur.isFinite, dur > 0 {
                 telemetry.duration = dur
                 savedDuration = dur
-                emitEvent(.timeChanged(position: telemetry.position, duration: dur))
+                emitEvent(.timeChanged(position: telemetry.position, duration: dur), forGeneration: generation)
                 emitTelemetry(force: true)
             }
 
@@ -889,13 +956,20 @@ final class MPVEngine: PlayerEngine {
         _ item: MediaRef,
         startAt: Double,
         paused: Bool,
-        resetRecoveryCounter: Bool
+        resetRecoveryCounter: Bool,
+        preassignedGeneration: Int? = nil
     ) {
         guard let handle = mpvHandle else {
             DiagnosticLogger.shared.log(.warning, category: "MPVEngine", "load called with nil handle -> initializing first")
             initializeMPVOnCommandQueue()
             guard mpvHandle != nil else { return }
-            loadOnCommandQueue(item, startAt: startAt, paused: paused, resetRecoveryCounter: resetRecoveryCounter)
+            loadOnCommandQueue(
+                item,
+                startAt: startAt,
+                paused: paused,
+                resetRecoveryCounter: resetRecoveryCounter,
+                preassignedGeneration: preassignedGeneration
+            )
             return
         }
 
@@ -912,21 +986,28 @@ final class MPVEngine: PlayerEngine {
             persistProgressIfAllowed(sync: false)
         }
 
-        generation += 1
+        let assignedGen = preassignedGeneration ?? nextEnqueuedGeneration()
+        generation = assignedGen
         hasFileLoadedForGeneration = false
         hasPlaybackRestartForGeneration = false
         currentItem = item
         savedPosition = max(0, startAt)
+        savedDuration = 0
+        telemetry.position = max(0, startAt)
+        telemetry.duration = 0
+        telemetry.isBuffering = false
         userIntentIsPlaying = !paused
 
         let uriKey = item.mpvURLString
         stateLock.lock()
+        currentTracks = []
         if let knownSize = item.expectedFileSize, knownSize > 0 {
             knownFileSizesByURI[uriKey] = knownSize
         } else {
             knownFileSizesByURI.removeValue(forKey: uriKey)
         }
         stateLock.unlock()
+        emitEvent(.tracksChanged([]), forGeneration: assignedGen)
 
         let isCurrentlyBackground = (lifecycleState == .background)
         if !isCurrentlyBackground {
@@ -944,8 +1025,16 @@ final class MPVEngine: PlayerEngine {
 
         setPropertyFlagAsync(handle, "pause", paused || isCurrentlyBackground)
 
+        // Tag drive:// URI with ?gen=<gen> so stale stream opens are rejected in 0ms without touching Google Drive API.
+        let loadTargetURL: String
+        if uriKey.hasPrefix("drive://") {
+            loadTargetURL = "\(uriKey)?gen=\(assignedGen)"
+        } else {
+            loadTargetURL = uriKey
+        }
+
         // PRD §5: mpv 0.38+ loadfile signature: ["loadfile", url, "replace", "-1", options]
-        var cmdArgs = ["loadfile", item.mpvURLString, "replace", "-1"]
+        var cmdArgs = ["loadfile", loadTargetURL, "replace", "-1"]
         if !loadOptions.isEmpty {
             cmdArgs.append(loadOptions.joined(separator: ","))
         }
@@ -953,9 +1042,9 @@ final class MPVEngine: PlayerEngine {
         DiagnosticLogger.shared.log(
             .info,
             category: "MPVEngine",
-            "loadfile gen=\(generation) file=\(item.fileName) start=\(String(format: "%.2f", startAt))s paused=\(paused)"
+            "loadfile gen=\(assignedGen) file=\(item.fileName) start=\(String(format: "%.2f", startAt))s paused=\(paused)"
         )
-        runCommandAsync(handle, cmdArgs)
+        runCommandAsync(handle, cmdArgs, replyUserdata: Self.loadfileReplyTagBase &+ UInt64(assignedGen))
     }
 
     private func restoreFromBackgroundIfNeededOnCommandQueue() {
@@ -1352,27 +1441,50 @@ final class MPVEngine: PlayerEngine {
     }
 
     private func makeDriveStreamSource(for uri: String) -> ByteStreamSource? {
-        // Read shared engine state under `stateLock`, then release BEFORE creating stream source or calling callbacks.
-        stateLock.lock()
-        let shutDown = isShutDown
-        let knownFileSize = knownFileSizesByURI[uri]
-        stateLock.unlock()
-
-        guard !shutDown else { return nil }
-
-        // Format: drive://<accountId>/<fileId>
+        // Format: drive://<accountId>/<fileId>[?gen=<gen>]
         guard uri.hasPrefix("drive://") else { return nil }
         let stripped = String(uri.dropFirst("drive://".count))
-        let parts = stripped.split(separator: "/", maxSplits: 1)
+        let querySplit = stripped.split(separator: "?", maxSplits: 1)
+        let pathPart = String(querySplit[0])
+        var uriGen: Int? = nil
+        if querySplit.count == 2 {
+            for pair in querySplit[1].split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 && kv[0] == "gen", let parsed = Int(kv[1]) {
+                    uriGen = parsed
+                }
+            }
+        }
+
+        let parts = pathPart.split(separator: "/", maxSplits: 1)
         guard parts.count == 2 else { return nil }
         let accountId = String(parts[0])
         let fileId = String(parts[1])
+        let baseURI = "drive://\(accountId)/\(fileId)"
 
-        guard let tokenProvider = tokenProvider else {
-            DiagnosticLogger.shared.log(.error, category: "MPVEngine", "No DriveTokenProvider configured for \(uri)")
+        // Read shared engine state under `stateLock`, then release BEFORE creating stream source or calling callbacks.
+        stateLock.lock()
+        let shutDown = isShutDown
+        let latestGen = latestEnqueuedGeneration
+        let knownFileSize = knownFileSizesByURI[baseURI]
+        stateLock.unlock()
+
+        guard !shutDown else { return nil }
+        if let uriGen = uriGen, uriGen < latestGen {
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "MPVEngine",
+                "Rejected stale drive:// open (uriGen=\(uriGen) < latestGen=\(latestGen))"
+            )
             return nil
         }
 
+        guard let tokenProvider = tokenProvider else {
+            DiagnosticLogger.shared.log(.error, category: "MPVEngine", "No DriveTokenProvider configured for \(baseURI)")
+            return nil
+        }
+
+        let capturedGen = uriGen ?? latestGen
         return DriveByteSource(
             accountId: accountId,
             fileId: fileId,
@@ -1380,21 +1492,21 @@ final class MPVEngine: PlayerEngine {
             knownFileSize: knownFileSize,
             onStatusChange: { [weak self] statusMsg in
                 self?.commandQueue.async { [weak self] in
-                    guard let self = self, !self.isShutDown else { return }
+                    guard let self = self, !self.isShutDown, capturedGen == self.generation else { return }
                     self.emitStatus(statusMsg)
                 }
             },
             onFileSizeChanged: { [weak self] verifiedSize in
                 self?.commandQueue.async { [weak self] in
-                    guard let self = self, !self.isShutDown else { return }
-                    guard let item = self.currentItem, item.mpvURLString == uri else { return }
+                    guard let self = self, !self.isShutDown, capturedGen == self.generation else { return }
+                    guard let item = self.currentItem, item.mpvURLString == baseURI else { return }
                     guard item.expectedFileSize != verifiedSize else { return }
 
                     self.stateLock.lock()
                     if verifiedSize > 0 {
-                        self.knownFileSizesByURI[uri] = verifiedSize
+                        self.knownFileSizesByURI[baseURI] = verifiedSize
                     } else {
-                        self.knownFileSizesByURI.removeValue(forKey: uri)
+                        self.knownFileSizesByURI.removeValue(forKey: baseURI)
                     }
                     self.stateLock.unlock()
 
@@ -1476,7 +1588,7 @@ final class MPVEngine: PlayerEngine {
         stateLock.lock()
         currentTracks = parsed
         stateLock.unlock()
-        emitEvent(.tracksChanged(parsed))
+        emitEvent(.tracksChanged(parsed), forGeneration: generation)
     }
 
     private func runCommandAsync(_ handle: OpaquePointer, _ args: [String], replyUserdata: UInt64 = 0) {
@@ -1563,10 +1675,51 @@ final class MPVEngine: PlayerEngine {
         emitEvent(.telemetryUpdated(snapshot))
     }
 
-    private func emitEvent(_ event: PlayerEvent) {
+    private func emitEvent(_ event: PlayerEvent, forGeneration eventGen: Int? = nil) {
         DispatchQueue.main.async { [weak self] in
-            self?.onEvent?(event)
+            guard let self = self else { return }
+            if let eventGen = eventGen, eventGen != self.currentLatestGeneration() {
+                return
+            }
+            self.onEvent?(event)
         }
+    }
+
+    private func nextEnqueuedGeneration() -> Int {
+        stateLock.lock()
+        latestEnqueuedGeneration += 1
+        let value = latestEnqueuedGeneration
+        stateLock.unlock()
+        return value
+    }
+
+    private func currentLatestGeneration() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return latestEnqueuedGeneration
+    }
+
+    private static func extractPlaylistEntryId(from node: mpv_node) -> Int64? {
+        guard node.format == MPV_FORMAT_NODE_MAP,
+              let mapPtr = node.u.list else {
+            return nil
+        }
+        let count = Int(mapPtr.pointee.num)
+        guard count > 0,
+              let keysPtr = mapPtr.pointee.keys,
+              let valuesPtr = mapPtr.pointee.values else {
+            return nil
+        }
+        for idx in 0..<count {
+            guard let keyC = keysPtr[idx] else { continue }
+            if String(cString: keyC) == "playlist_entry_id" {
+                let val = valuesPtr[idx]
+                if val.format == MPV_FORMAT_INT64 {
+                    return val.u.int64
+                }
+            }
+        }
+        return nil
     }
 
     private func checkOptionStatus(_ label: String, _ status: CInt) {
