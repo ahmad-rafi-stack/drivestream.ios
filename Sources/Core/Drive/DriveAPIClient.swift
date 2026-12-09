@@ -180,7 +180,23 @@ final class DriveAPIClient {
         let data = try await performAuthorizedGET(accountId: accountId, url: url)
         do {
             let decoded = try JSONDecoder().decode(DriveListResponseDTO.self, from: data)
-            let mapped = (decoded.files ?? []).map { mapDTO($0) }
+            let rawList = decoded.files ?? []
+            var mapped: [DriveItem] = []
+            var skippedCount = 0
+            for entry in rawList {
+                if let dto = entry.value {
+                    mapped.append(mapDTO(dto))
+                } else {
+                    skippedCount += 1
+                }
+            }
+            if skippedCount > 0 {
+                DiagnosticLogger.shared.log(
+                    .warning,
+                    category: "DriveAPI",
+                    "Skipped \(skippedCount) malformed Drive item(s) while decoding folder listing"
+                )
+            }
             return DriveListPage(items: mapped, nextPageToken: decoded.nextPageToken)
         } catch {
             throw DriveAPIError.decodingFailed(error.localizedDescription)
@@ -310,7 +326,7 @@ final class DriveAPIClient {
 
     private struct DriveListResponseDTO: Decodable {
         let nextPageToken: String?
-        let files: [DriveFileDTO]?
+        let files: [LossyDecodable<DriveFileDTO>]?
     }
 
     private struct ThumbnailOnlyDTO: Decodable {

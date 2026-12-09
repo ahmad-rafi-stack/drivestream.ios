@@ -32,8 +32,8 @@ enum DriveSortOption: String, CaseIterable, Identifiable {
 
 struct DriveItem: Identifiable, Equatable {
     struct ShortcutDetails: Codable, Equatable {
-        let targetId: String
-        let targetMimeType: String
+        let targetId: String?
+        let targetMimeType: String?
     }
 
     struct VideoMediaMetadata: Equatable {
@@ -67,15 +67,21 @@ struct DriveItem: Identifiable, Equatable {
     ]
 
     var isShortcut: Bool {
-        return mimeType == Self.shortcutMimeType && shortcutDetails != nil
+        return mimeType == Self.shortcutMimeType
     }
 
     var effectiveId: String {
-        return shortcutDetails?.targetId ?? id
+        if let target = shortcutDetails?.targetId, !target.isEmpty {
+            return target
+        }
+        return id
     }
 
     var effectiveMimeType: String {
-        return shortcutDetails?.targetMimeType ?? mimeType
+        if let targetMime = shortcutDetails?.targetMimeType, !targetMime.isEmpty {
+            return targetMime
+        }
+        return mimeType
     }
 
     var fileExtension: String {
