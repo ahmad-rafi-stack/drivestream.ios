@@ -70,6 +70,7 @@ final class MPVEngine: PlayerEngine {
 
     private var recoveryWatchdogWorkItem: DispatchWorkItem?
     private var hasAttemptedRecreateOnRecovery: Bool = false
+    private var isAudioInterrupted: Bool = false
     private var audioObservers: [NSObjectProtocol] = []
 
     // Rotation / external resize sync for MoltenVK (`context_moltenvk.m` only reads drawableSize in reconfig)
@@ -153,6 +154,10 @@ final class MPVEngine: PlayerEngine {
             self.isScrubbing = false
             self.userIntentIsPlaying = !paused
             self.telemetry.isPaused = paused
+            if !paused {
+                self.isAudioInterrupted = false
+                self.cancelPendingResizeWorkItemsOnCommandQueue()
+            }
             self.emitEvent(.pauseChanged(paused))
             if let handle = self.mpvHandle {
                 self.setPropertyFlagAsync(handle, "pause", paused)
@@ -308,19 +313,27 @@ final class MPVEngine: PlayerEngine {
     }
 
     func endScrubbing(seekTo seconds: Double) {
-        let clamped = max(0, seconds)
+        let requested = max(0, seconds)
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown else { return }
             let wasScrubbing = self.isScrubbing
             self.isScrubbing = false
             guard let handle = self.mpvHandle else { return }
 
+            // Avoid seeking past the last frame PTS under `keep-open=yes` when dragged to 100% EOF.
+            let clamped: Double
+            if self.savedDuration.isFinite && self.savedDuration > 2.0 {
+                clamped = min(requested, self.savedDuration - 0.5)
+            } else {
+                clamped = requested
+            }
+
             self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), "absolute+exact"])
             if self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
                 self.savedPosition = clamped
             }
             if wasScrubbing && self.lifecycleState != .background {
-                let targetPaused = !self.userIntentIsPlaying
+                let targetPaused = !self.userIntentIsPlaying || self.isAudioInterrupted
                 self.setPropertyFlagAsync(handle, "pause", targetPaused)
                 if !targetPaused && self.activeResizeCropNudge {
                     self.activeResizeCropNudge = false
@@ -336,7 +349,7 @@ final class MPVEngine: PlayerEngine {
             guard self.isScrubbing else { return }
             self.isScrubbing = false
             if let handle = self.mpvHandle, self.lifecycleState != .background {
-                let targetPaused = !self.userIntentIsPlaying
+                let targetPaused = !self.userIntentIsPlaying || self.isAudioInterrupted
                 self.setPropertyFlagAsync(handle, "pause", targetPaused)
                 if !targetPaused && self.activeResizeCropNudge {
                     self.activeResizeCropNudge = false
@@ -374,10 +387,7 @@ final class MPVEngine: PlayerEngine {
                 return
             }
 
-            self.resizeDebounceWorkItem?.cancel()
-            self.resizeVerifyWorkItem?.cancel()
-            self.resizeVerifyWorkItem = nil
-            self.resizeRetryStage = 0
+            self.cancelPendingResizeWorkItemsOnCommandQueue()
 
             let work = DispatchWorkItem { [weak self] in
                 self?.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
@@ -385,6 +395,14 @@ final class MPVEngine: PlayerEngine {
             self.resizeDebounceWorkItem = work
             self.commandQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
         }
+    }
+
+    private func cancelPendingResizeWorkItemsOnCommandQueue() {
+        resizeDebounceWorkItem?.cancel()
+        resizeDebounceWorkItem = nil
+        resizeVerifyWorkItem?.cancel()
+        resizeVerifyWorkItem = nil
+        resizeRetryStage = 0
     }
 
     private func currentOSDDimensions(_ handle: OpaquePointer) -> (width: Int, height: Int)? {
@@ -441,7 +459,8 @@ final class MPVEngine: PlayerEngine {
                   let handle = self.mpvHandle,
                   self.generation == currentGen,
                   self.hasFileLoadedForGeneration,
-                  self.lifecycleState != .background else {
+                  self.hasPlaybackRestartForGeneration,
+                  self.lifecycleState == .ready else {
                 return
             }
             let expectedW = self.lastAppliedDrawableSize.width
@@ -517,6 +536,7 @@ final class MPVEngine: PlayerEngine {
             guard self.lifecycleState == .ready || self.lifecycleState == .loading else { return }
             self.pauseThumbWorkItem?.cancel()
             self.pauseThumbWorkItem = nil
+            self.cancelPendingResizeWorkItemsOnCommandQueue()
             self.isScrubbing = false
             // Preserve userIntentIsPlaying BEFORE pausing for resignActive
             self.persistProgressIfAllowed(sync: false)
@@ -554,6 +574,7 @@ final class MPVEngine: PlayerEngine {
 
             self.pauseThumbWorkItem?.cancel()
             self.pauseThumbWorkItem = nil
+            self.cancelPendingResizeWorkItemsOnCommandQueue()
             self.isScrubbing = false
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.persistProgressIfAllowed(sync: true)
@@ -592,6 +613,7 @@ final class MPVEngine: PlayerEngine {
     func handleDidBecomeActive() {
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown else { return }
+            self.isAudioInterrupted = false
             if self.lifecycleState == .background {
                 self.restoreFromBackgroundIfNeededOnCommandQueue()
             } else {
@@ -647,9 +669,11 @@ final class MPVEngine: PlayerEngine {
                 guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
                 switch type {
                 case .began:
+                    self.isAudioInterrupted = true
                     DiagnosticLogger.shared.log(.info, category: "Audio", "Audio interruption began -> pausing")
                     self.setPropertyFlagAsync(handle, "pause", true)
                 case .ended:
+                    self.isAudioInterrupted = false
                     let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                     let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
                     let shouldResume = options.contains(.shouldResume)
@@ -661,6 +685,10 @@ final class MPVEngine: PlayerEngine {
                     if shouldResume && self.userIntentIsPlaying && (self.lifecycleState == .ready || self.lifecycleState == .restoring) {
                         self.configureAudioSession()
                         self.setPropertyFlagAsync(handle, "pause", false)
+                        if self.activeResizeCropNudge {
+                            self.activeResizeCropNudge = false
+                            self.setPropertyStringAsync(handle, "video-crop", "")
+                        }
                     }
                 @unknown default:
                     break
@@ -907,7 +935,12 @@ final class MPVEngine: PlayerEngine {
                     self.setLifecycleStateOnCommandQueue(.ready)
                     self.emitStatus(nil)
                     if (wasRestoring || !self.userIntentIsPlaying), let h = self.mpvHandle {
-                        self.setPropertyFlagAsync(h, "pause", !self.userIntentIsPlaying)
+                        let targetPaused = !self.userIntentIsPlaying || self.isAudioInterrupted
+                        self.setPropertyFlagAsync(h, "pause", targetPaused)
+                        if !targetPaused && self.activeResizeCropNudge {
+                            self.activeResizeCropNudge = false
+                            self.setPropertyStringAsync(h, "video-crop", "")
+                        }
                     }
                 }
 
@@ -1147,11 +1180,8 @@ final class MPVEngine: PlayerEngine {
         pauseThumbWorkItem?.cancel()
         pauseThumbWorkItem = nil
         isScrubbing = false
-        resizeDebounceWorkItem?.cancel()
-        resizeDebounceWorkItem = nil
-        resizeVerifyWorkItem?.cancel()
-        resizeVerifyWorkItem = nil
-        resizeRetryStage = 0
+        isAudioInterrupted = false
+        cancelPendingResizeWorkItemsOnCommandQueue()
         if activeResizeCropNudge {
             activeResizeCropNudge = false
             setPropertyStringAsync(handle, "video-crop", "")
@@ -1295,12 +1325,8 @@ final class MPVEngine: PlayerEngine {
         let shouldPause = !userIntentIsPlaying
 
         emitStatus("Membuat ulang engine...")
-        resizeDebounceWorkItem?.cancel()
-        resizeDebounceWorkItem = nil
-        resizeVerifyWorkItem?.cancel()
-        resizeVerifyWorkItem = nil
+        cancelPendingResizeWorkItemsOnCommandQueue()
         activeResizeCropNudge = false
-        resizeRetryStage = 0
         destroyHandleOnCommandQueue()
 
         // Recreate MetalLayerView on main thread synchronously from commandQueue (never vice versa!)
@@ -1350,12 +1376,8 @@ final class MPVEngine: PlayerEngine {
             self.stateLock.lock()
             self.isShutDown = true
             self.stateLock.unlock()
-            self.resizeDebounceWorkItem?.cancel()
-            self.resizeDebounceWorkItem = nil
-            self.resizeVerifyWorkItem?.cancel()
-            self.resizeVerifyWorkItem = nil
+            self.cancelPendingResizeWorkItemsOnCommandQueue()
             self.activeResizeCropNudge = false
-            self.resizeRetryStage = 0
             self.cancelRecoveryWatchdogOnCommandQueue()
             self.destroyHandleOnCommandQueue()
             self.setLifecycleStateOnCommandQueue(.idle)

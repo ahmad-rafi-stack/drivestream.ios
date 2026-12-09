@@ -1062,6 +1062,7 @@ final class VideoPlayerViewController: UIViewController {
             } else if state == .restoring {
                 updateStatusBanner("Menyambung ulang...", showRetry: false)
             } else if state == .failed {
+                hidePosterAnimated()
                 updateStatusBanner("Pemutaran gagal", showRetry: true)
             }
 
@@ -1112,6 +1113,7 @@ final class VideoPlayerViewController: UIViewController {
             updateStatusBanner(msg, showRetry: false)
 
         case .error(let msg):
+            hidePosterAnimated()
             updateStatusBanner(msg, showRetry: true)
 
         case .tracksChanged(let tracks):
