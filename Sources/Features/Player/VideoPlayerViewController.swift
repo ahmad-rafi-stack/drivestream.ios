@@ -787,6 +787,9 @@ final class VideoPlayerViewController: UIViewController {
             self.updateTimeLabel(position: previewTime, duration: self.currentDuration)
             self.updateScrubTimePill(time: previewTime, thumbCenterXInScrubber: thumbCenterX)
         }
+        scrubber.onPreviewSeekRequested = { [weak self] target in
+            self?.engine?.previewScrub(to: target)
+        }
         scrubber.onScrubEnded = { [weak self] finalTarget in
             guard let self = self else { return }
             self.setScrubTimePillVisible(false)

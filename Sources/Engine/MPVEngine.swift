@@ -312,6 +312,28 @@ final class MPVEngine: PlayerEngine {
         }
     }
 
+    func previewScrub(to seconds: Double) {
+        let requested = max(0, seconds)
+        commandQueue.async { [weak self] in
+            guard let self = self,
+                  !self.isShutDown,
+                  self.isScrubbing,
+                  let handle = self.mpvHandle,
+                  self.hasFileLoadedForGeneration,
+                  self.lifecycleState != .background else {
+                return
+            }
+            let clamped: Double
+            if self.savedDuration.isFinite && self.savedDuration > 2.0 {
+                clamped = min(requested, self.savedDuration - 0.5)
+            } else {
+                clamped = requested
+            }
+            // Keep mpv paused (0 audio stutter) and do NOT mutate savedPosition or persist progress during drag.
+            self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), "absolute+keyframes"])
+        }
+    }
+
     func endScrubbing(seekTo seconds: Double) {
         let requested = max(0, seconds)
         commandQueue.async { [weak self] in
@@ -349,6 +371,9 @@ final class MPVEngine: PlayerEngine {
             guard self.isScrubbing else { return }
             self.isScrubbing = false
             if let handle = self.mpvHandle, self.lifecycleState != .background {
+                if self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
+                    self.runCommandAsync(handle, ["seek", String(format: "%.3f", max(0, self.savedPosition)), "absolute+exact"])
+                }
                 let targetPaused = !self.userIntentIsPlaying || self.isAudioInterrupted
                 self.setPropertyFlagAsync(handle, "pause", targetPaused)
                 if !targetPaused && self.activeResizeCropNudge {

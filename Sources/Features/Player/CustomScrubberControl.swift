@@ -3,11 +3,12 @@ import UIKit
 /// YouTube-style video scrubber control (PRD §9 & §16 M3):
 /// - Minimum 44 pt vertical touch area with slim 3 pt visual track (expands to 6 pt while dragging)
 /// - Supports direct tap anywhere on the track as well as smooth 60fps dragging with floating time capsule
-/// - Clean Scrub (Seek on Release): avoids mid-drag network Range thrashing & audio stutter; commits 1 exact seek on release
-/// - Anti-jumpback state machine: locks thumb to `lockedSeekTarget` until playback catches up (or 3.5s timeout)
+/// - Paused Throttled Keyframe Preview: coalesces preview seeks every ~0.35s while paused (0 audio stutter), commits 1 exact seek on release
+/// - Anti-jumpback state machine: locks thumb to `lockedSeekTarget` on release until playback catches up (or 3.5s timeout)
 final class CustomScrubberControl: UIControl {
     var onScrubBegan: (() -> Void)?
     var onPreviewChanged: ((Double, CGFloat) -> Void)?
+    var onPreviewSeekRequested: ((Double) -> Void)?
     var onScrubEnded: ((Double) -> Void)?
     var onScrubCancelled: (() -> Void)?
 
@@ -18,6 +19,10 @@ final class CustomScrubberControl: UIControl {
     private var preScrubTime: Double = 0
     private var lockedSeekTarget: Double?
     private var lockReleaseWorkItem: DispatchWorkItem?
+    private var lastPreviewSeekSentAt: TimeInterval = 0
+    private var pendingPreviewSeekTarget: Double?
+    private var previewSeekTimer: Timer?
+    private let previewSeekInterval: TimeInterval = 0.35
 
     private let trackBackgroundLayer = CALayer()
     private let progressLayer = CALayer()
@@ -43,6 +48,7 @@ final class CustomScrubberControl: UIControl {
     }
 
     deinit {
+        previewSeekTimer?.invalidate()
         lockReleaseWorkItem?.cancel()
     }
 
@@ -111,6 +117,9 @@ final class CustomScrubberControl: UIControl {
 
     func cancelActiveScrub() {
         guard isScrubbing else { return }
+        previewSeekTimer?.invalidate()
+        previewSeekTimer = nil
+        pendingPreviewSeekTarget = nil
         isScrubbing = false
         lockedSeekTarget = nil
         lockReleaseWorkItem?.cancel()
@@ -121,6 +130,9 @@ final class CustomScrubberControl: UIControl {
     }
 
     func reset() {
+        previewSeekTimer?.invalidate()
+        previewSeekTimer = nil
+        pendingPreviewSeekTarget = nil
         lockReleaseWorkItem?.cancel()
         lockReleaseWorkItem = nil
         lockedSeekTarget = nil
@@ -137,11 +149,13 @@ final class CustomScrubberControl: UIControl {
         guard duration > 0 else { return false }
         preScrubTime = currentTime
         isScrubbing = true
+        lockedSeekTarget = nil
+        lockReleaseWorkItem?.cancel()
+        lockReleaseWorkItem = nil
         onScrubBegan?()
 
         let target = timeForTouch(touch)
         currentTime = target
-        lockedSeekTarget = target
         updateLayerFrames(animated: true)
         onPreviewChanged?(target, thumbCenterX(for: target))
         return true
@@ -151,14 +165,18 @@ final class CustomScrubberControl: UIControl {
         guard duration > 0 else { return false }
         let target = timeForTouch(touch)
         currentTime = target
-        lockedSeekTarget = target
         updateLayerFrames(animated: false)
         onPreviewChanged?(target, thumbCenterX(for: target))
+        dispatchThrottledPreviewSeek(target)
         return true
     }
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         guard isScrubbing else { return }
+        previewSeekTimer?.invalidate()
+        previewSeekTimer = nil
+        pendingPreviewSeekTarget = nil
+
         let finalTarget = touch.map { timeForTouch($0) } ?? currentTime
         currentTime = finalTarget
         lockedSeekTarget = finalTarget
@@ -174,7 +192,30 @@ final class CustomScrubberControl: UIControl {
         cancelActiveScrub()
     }
 
-    // MARK: - Lock Timeout
+    // MARK: - Preview Seek Throttling & Lock Timeout
+
+    private func dispatchThrottledPreviewSeek(_ target: Double) {
+        let now = CACurrentMediaTime()
+        if now - lastPreviewSeekSentAt >= previewSeekInterval {
+            lastPreviewSeekSentAt = now
+            pendingPreviewSeekTarget = nil
+            onPreviewSeekRequested?(target)
+        } else {
+            pendingPreviewSeekTarget = target
+            if previewSeekTimer == nil {
+                let remaining = max(0.05, previewSeekInterval - (now - lastPreviewSeekSentAt))
+                previewSeekTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.previewSeekTimer = nil
+                    if self.isScrubbing, let latest = self.pendingPreviewSeekTarget {
+                        self.pendingPreviewSeekTarget = nil
+                        self.lastPreviewSeekSentAt = CACurrentMediaTime()
+                        self.onPreviewSeekRequested?(latest)
+                    }
+                }
+            }
+        }
+    }
 
     private func scheduleLockReleaseTimeout() {
         lockReleaseWorkItem?.cancel()

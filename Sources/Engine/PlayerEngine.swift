@@ -160,6 +160,7 @@ protocol PlayerEngine: AnyObject {
     func setPaused(_ paused: Bool)
     func seek(to seconds: Double, exact: Bool)
     func beginScrubbing()
+    func previewScrub(to seconds: Double)
     func endScrubbing(seekTo seconds: Double)
     func cancelScrubbing()
     func setSpeed(_ speed: Double)
