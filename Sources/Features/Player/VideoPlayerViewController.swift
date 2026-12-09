@@ -100,6 +100,7 @@ final class VideoPlayerViewController: UIViewController {
     }
     private var activeVerticalAdjust: VerticalAdjustKind?
     private var verticalAdjustStartValue: Float = 0.5
+    private var initialScreenBrightness: CGFloat?
     private var verticalAdjustPanGesture: UIPanGestureRecognizer!
     private var zoomPanGesture: UIPanGestureRecognizer!
 
@@ -217,7 +218,9 @@ final class VideoPlayerViewController: UIViewController {
             metalLayerView: initialMetal,
             tokenProvider: tokenProvider
         ) { [weak self] recreatedMetal in
-            self?.attachMetalView(recreatedMetal)
+            guard let self = self else { return }
+            self.attachMetalView(recreatedMetal)
+            self.resyncEnginePreferencesAfterRecreate()
         }
 
         engine.onEvent = { [weak self] event in
@@ -262,6 +265,7 @@ final class VideoPlayerViewController: UIViewController {
         UIApplication.shared.isIdleTimerDisabled = false
         // PRD §9: Reset orientation to free ONLY when actually being dismissed (not when sheets appear)
         if isBeingDismissed {
+            restoreScreenBrightnessIfAdjusted()
             OrientationLockManager.shared.resetToFreeIfDismissing(self)
         }
     }
@@ -927,6 +931,11 @@ final class VideoPlayerViewController: UIViewController {
                     self.gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = false }
                     self.lockOverlay.isHidden = false
                 }
+            },
+            nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] _ in
+                guard let self = self, !self.hasShutDown else { return }
+                self.stopObservingHardwareVolume()
+                self.startObservingHardwareVolume()
             }
         ]
     }
@@ -1227,6 +1236,9 @@ final class VideoPlayerViewController: UIViewController {
             let width = max(1.0, gestureSurface.bounds.width)
             if startX < width * 0.35 {
                 activeVerticalAdjust = .brightness
+                if initialScreenBrightness == nil {
+                    initialScreenBrightness = UIScreen.main.brightness
+                }
                 verticalAdjustStartValue = Float(UIScreen.main.brightness)
             } else if startX > width * 0.65 {
                 activeVerticalAdjust = .volume
@@ -1281,6 +1293,7 @@ final class VideoPlayerViewController: UIViewController {
 
     private func applySystemVolume(_ value: Float) {
         let clamped = max(0.0, min(1.0, value))
+        let previous = lastObservedSystemVolume ?? currentSystemVolume()
         lastGestureVolumeChangeAt = CACurrentMediaTime()
         lastObservedSystemVolume = clamped
         if let slider = systemVolumeSlider() {
@@ -1289,6 +1302,10 @@ final class VideoPlayerViewController: UIViewController {
         } else {
             mpvFallbackVolume = clamped
             engine?.setVolume(Double(clamped * 100.0))
+        }
+        // Unmute automatically only when user actively raises volume via right-edge swipe
+        if isMuted && clamped > previous + 0.001 && clamped > 0.001 {
+            unmuteFromVolumeIncrease()
         }
     }
 
@@ -1314,7 +1331,8 @@ final class VideoPlayerViewController: UIViewController {
         let clamped = max(0.0, min(1.0, newVolume))
 
         // Ignore duplicate callbacks with unchanged volume (prevents false HUD on player open)
-        if let previous = lastObservedSystemVolume, abs(clamped - previous) < 0.001 {
+        let previous = lastObservedSystemVolume
+        if let previous = previous, abs(clamped - previous) < 0.001 {
             return
         }
         lastObservedSystemVolume = clamped
@@ -1324,18 +1342,38 @@ final class VideoPlayerViewController: UIViewController {
             return
         }
 
-        // If player was muted via Mute button and user presses hardware volume up, unmute cleanly
-        if isMuted && clamped > 0.001 {
-            isMuted = false
-            engine?.setMuted(false)
-            muteButton.setImage(
-                UIImage(systemName: "speaker.wave.2.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
-                for: .normal
-            )
+        // Unmute ONLY when hardware volume increases (Volume Down while muted must stay muted)
+        if isMuted && clamped > (previous ?? 0) + 0.001 && clamped > 0.001 {
+            unmuteFromVolumeIncrease()
         }
 
         volumeEdgeBar.show(value: clamped)
         volumeEdgeBar.scheduleFadeOut(after: 0.8)
+    }
+
+    private func unmuteFromVolumeIncrease() {
+        isMuted = false
+        engine?.setMuted(false)
+        muteButton.setImage(
+            UIImage(systemName: "speaker.wave.2.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)),
+            for: .normal
+        )
+    }
+
+    private func restoreScreenBrightnessIfAdjusted() {
+        if let saved = initialScreenBrightness {
+            UIScreen.main.brightness = saved
+            initialScreenBrightness = nil
+        }
+    }
+
+    private func resyncEnginePreferencesAfterRecreate() {
+        engine?.setMuted(isMuted)
+        engine?.setSpeed(playbackSpeed)
+        engine?.setFill(isFillMode)
+        if zoomScale > 1.01 {
+            engine?.setZoom(scale: zoomScale, panX: panX, panY: panY)
+        }
     }
 
     private func clampPan() {
@@ -1461,6 +1499,7 @@ final class VideoPlayerViewController: UIViewController {
     @objc private func handleCloseTapped() {
         guard !hasShutDown else { return }
         hasShutDown = true
+        restoreScreenBrightnessIfAdjusted()
         cancelTimersAndTasks()
         engine?.shutdown()
         dismiss(animated: true)
