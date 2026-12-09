@@ -410,7 +410,10 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                         condition.unlock()
                         continue
                     }
-                    let outcome = evaluateTransferOutcomeLocked(transfer)
+                    let outcome = evaluateTransferOutcomeLocked(transfer, allowFastReconnect: transientRetryIndex == 0)
+                    if case .retryImmediate = outcome {
+                        transientRetryIndex = 1
+                    }
                     condition.unlock()
 
                     switch handleRetryAction(
@@ -453,6 +456,13 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                     return -1
                 }
                 emitStatus("Menunggu koneksi...")
+                condition.wait(until: Date().addingTimeInterval(0.5))
+                condition.unlock()
+                continue
+            }
+
+            // 3b. While backgrounded, do not open new HTTP sockets; wait until foreground or cancel().
+            if isBackgrounded {
                 condition.wait(until: Date().addingTimeInterval(0.5))
                 condition.unlock()
                 continue
@@ -530,16 +540,27 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         condition.lock()
         let droppedBlocks = transientBlocks.count
         transientBlocks.removeAll()
+        var tasksToCancel: [URLSessionDataTask] = []
+        if let primary = primaryTransfer {
+            activeTransfersByTaskId.removeValue(forKey: primary.task.taskIdentifier)
+            tasksToCancel.append(primary.task)
+            primaryTransfer = nil
+        }
         if let prefetch = prefetchTransfer {
-            prefetch.task.cancel()
             activeTransfersByTaskId.removeValue(forKey: prefetch.task.taskIdentifier)
+            tasksToCancel.append(prefetch.task)
             prefetchTransfer = nil
         }
+        condition.broadcast()
         condition.unlock()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
         DiagnosticLogger.shared.log(
             .info,
             category: "DriveStream",
-            "Cleared transient cache (dropped \(droppedBlocks) blocks, kept pinned head/tail)"
+            "Cleared transient cache (dropped \(droppedBlocks) blocks, cancelled \(tasksToCancel.count) in-flight transfer(s), kept pinned head/tail)"
         )
     }
 
@@ -547,10 +568,27 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         condition.lock()
         let changed = (isBackgrounded != backgrounded)
         isBackgrounded = backgrounded
-        if changed {
+        var tasksToCancel: [URLSessionDataTask] = []
+        if backgrounded {
+            if let primary = primaryTransfer {
+                activeTransfersByTaskId.removeValue(forKey: primary.task.taskIdentifier)
+                tasksToCancel.append(primary.task)
+                primaryTransfer = nil
+            }
+            if let prefetch = prefetchTransfer {
+                activeTransfersByTaskId.removeValue(forKey: prefetch.task.taskIdentifier)
+                tasksToCancel.append(prefetch.task)
+                prefetchTransfer = nil
+            }
+        }
+        if changed || !tasksToCancel.isEmpty {
             condition.broadcast()
         }
         condition.unlock()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
     }
 
     // MARK: - URLSessionDataDelegate & Redirect Policy
@@ -856,7 +894,7 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
         case permanentFailure(String)
     }
 
-    private func evaluateTransferOutcomeLocked(_ transfer: ActiveTransfer) -> TransferOutcome {
+    private func evaluateTransferOutcomeLocked(_ transfer: ActiveTransfer, allowFastReconnect: Bool = false) -> TransferOutcome {
         if isClosed || isCancelled || sizeMismatchReloadRequired {
             return .cancelled
         }
@@ -866,6 +904,9 @@ final class DriveByteSource: NSObject, ByteStreamSource, URLSessionDataDelegate 
                 return (isClosed || isCancelled || sizeMismatchReloadRequired) ? .cancelled : .retryImmediate
             }
             let nsErr = err as NSError
+            if allowFastReconnect && nsErr.code == NSURLErrorNetworkConnectionLost && isOnline {
+                return .retryImmediate
+            }
             if !isOnline || nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorNetworkConnectionLost {
                 return .networkOffline
             }

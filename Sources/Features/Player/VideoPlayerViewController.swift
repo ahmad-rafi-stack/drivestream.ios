@@ -911,6 +911,7 @@ final class VideoPlayerViewController: UIViewController {
             },
             nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
+                self.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.didBecomeActive")
                 self.engine?.handleDidBecomeActive()
                 // Preserve lock & orientation state cleanly after returning from background
                 if self.isScreenLocked {

@@ -457,8 +457,9 @@ final class MPVEngine: PlayerEngine {
                 self.restoreFromBackgroundIfNeededOnCommandQueue()
             } else {
                 self.streamBridge?.setBackgrounded(false)
-                if self.lifecycleState == .ready, let handle = self.mpvHandle {
-                    // Returning from brief control center / notification shade without full backgrounding
+                if (self.lifecycleState == .ready || self.lifecycleState == .restoring || self.lifecycleState == .loading),
+                   let handle = self.mpvHandle {
+                    // Ensure audio session & userIntent play/pause stay synced after returning from app switcher / Control Center
                     self.configureAudioSession()
                     self.setPropertyFlagAsync(handle, "pause", !self.userIntentIsPlaying)
                 }
@@ -514,7 +515,7 @@ final class MPVEngine: PlayerEngine {
                         category: "Audio",
                         "Audio interruption ended | shouldResume=\(shouldResume) userIntentPlay=\(self.userIntentIsPlaying)"
                     )
-                    if shouldResume && self.userIntentIsPlaying && self.lifecycleState == .ready {
+                    if shouldResume && self.userIntentIsPlaying && (self.lifecycleState == .ready || self.lifecycleState == .restoring) {
                         self.configureAudioSession()
                         self.setPropertyFlagAsync(handle, "pause", false)
                     }
@@ -745,8 +746,12 @@ final class MPVEngine: PlayerEngine {
                 self.cancelRecoveryWatchdogOnCommandQueue()
 
                 if self.lifecycleState != .background {
+                    let wasRestoring = (self.lifecycleState == .restoring)
                     self.setLifecycleStateOnCommandQueue(.ready)
                     self.emitStatus(nil)
+                    if wasRestoring, let h = self.mpvHandle {
+                        self.setPropertyFlagAsync(h, "pause", !self.userIntentIsPlaying)
+                    }
                 }
 
                 // Verify actual AVAudioSession after mpv audio output initializes (PRD §7)
@@ -1078,16 +1083,16 @@ final class MPVEngine: PlayerEngine {
             String(format: "Restoring from background -> vid=%@, seek=%.2fs, play=%@", targetVid, savedPosition, userIntentIsPlaying.description)
         )
 
-        // Start 8s watchdog: if no playback-restart, fallback to loadfile with start=
+        // Start 5s watchdog: if no playback-restart, fallback to loadfile with start=
         let currentGen = generation
-        scheduleRecoveryWatchdogOnCommandQueue(afterSeconds: 8.0) { [weak self] in
+        scheduleRecoveryWatchdogOnCommandQueue(afterSeconds: 5.0) { [weak self] in
             guard let self = self, !self.isShutDown, self.lifecycleState == .restoring else { return }
             guard let item = self.currentItem, self.generation == currentGen else { return }
 
             DiagnosticLogger.shared.log(
                 .warning,
                 category: "MPVEngine",
-                String(format: "Recovery watchdog (8s) expired -> fallback loadfile start=%.2fs", self.savedPosition)
+                String(format: "Recovery watchdog (5s) expired -> fallback loadfile start=%.2fs", self.savedPosition)
             )
             self.emitStatus("Memuat ulang stream di posisi terakhir...")
             self.loadOnCommandQueue(item, startAt: self.savedPosition, paused: !self.userIntentIsPlaying, resetRecoveryCounter: false)
