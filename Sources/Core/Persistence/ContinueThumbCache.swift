@@ -105,6 +105,28 @@ final class ContinueThumbCache: ObservableObject {
         }
     }
 
+    func removeThumbnails(for items: [(accountId: String, fileId: String)]) {
+        guard !items.isEmpty else { return }
+        var urlsToDelete: [URL] = []
+        urlsToDelete.reserveCapacity(items.count)
+        for item in items where !item.accountId.isEmpty {
+            let key = Self.memoryKey(accountId: item.accountId, fileId: item.fileId)
+            memoryCache.removeObject(forKey: key)
+            urlsToDelete.append(thumbnailURL(accountId: item.accountId, fileId: item.fileId))
+        }
+        guard !urlsToDelete.isEmpty else { return }
+
+        queue.async { [weak self, fileManager] in
+            for url in urlsToDelete where fileManager.fileExists(atPath: url.path) {
+                try? fileManager.removeItem(at: url)
+            }
+            // Delay revision bump slightly so SwiftUI List delete animations finish smoothly before Browser refreshes.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self?.revision &+= 1
+            }
+        }
+    }
+
     func removeAll(forAccountId accountId: String, legacyFileIds: [String] = []) {
         memoryCache.removeAllObjects()
         let prefix = "\(Self.accountPrefix(for: accountId))_"

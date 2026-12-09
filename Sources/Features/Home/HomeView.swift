@@ -13,10 +13,22 @@ struct HomeView: View {
         return sessionStore.watchRecords.filter { $0.accountId == activeId }
     }
 
+    private var allVisibleSelected: Bool {
+        guard !filteredRecords.isEmpty else { return false }
+        return filteredRecords.allSatisfy { viewModel.selectedRecordIds.contains($0.id) }
+    }
+
+    private var selectedVisibleCount: Int {
+        return filteredRecords.reduce(0) { count, record in
+            count + (viewModel.selectedRecordIds.contains(record.id) ? 1 : 0)
+        }
+    }
+
     var body: some View {
         NavigationView {
             List {
-                if let activeSession = sessionStore.activeSession,
+                if !viewModel.isSelecting,
+                   let activeSession = sessionStore.activeSession,
                    activeSession.sourceKind == .googleDrive,
                    accountStore.accounts.contains(where: { $0.accountId == activeSession.accountId }) {
                     jetsamRecoverySection(activeSession)
@@ -28,14 +40,52 @@ struct HomeView: View {
             .navigationTitle("Beranda")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if viewModel.isSelecting {
+                        Button(allVisibleSelected ? "Batal Pilih" : "Pilih Semua") {
+                            viewModel.toggleSelectAll(in: filteredRecords)
+                        }
+                    } else if !filteredRecords.isEmpty {
+                        Button("Pilih") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                viewModel.enterSelectionMode()
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    accountPickerMenu
+                    if viewModel.isSelecting {
+                        Button("Selesai") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                viewModel.exitSelectionMode()
+                            }
+                        }
+                        .font(.body.weight(.semibold))
+                    } else {
+                        accountPickerMenu
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if viewModel.isSelecting {
+                    selectionBottomBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
             viewModel.handleAppearIfNeeded()
+        }
+        .onChange(of: accountStore.activeAccountId) { _ in
+            if viewModel.isSelecting {
+                viewModel.exitSelectionMode()
+            }
+        }
+        .onChange(of: filteredRecords.isEmpty) { isEmpty in
+            if isEmpty && viewModel.isSelecting {
+                viewModel.exitSelectionMode()
+            }
         }
         .alert(
             "DriveStream",
@@ -135,20 +185,63 @@ struct HomeView: View {
                 .padding(.vertical, 24)
             } else {
                 ForEach(filteredRecords) { record in
+                    let isSelected = viewModel.selectedRecordIds.contains(record.id)
                     Button(action: {
-                        viewModel.openWatchRecord(record)
+                        if viewModel.isSelecting {
+                            viewModel.toggleSelection(for: record.id)
+                        } else {
+                            viewModel.openWatchRecord(record)
+                        }
                     }) {
-                        ContinueWatchingRowView(record: record, thumbRevision: thumbCache.revision)
+                        ContinueWatchingRowView(
+                            record: record,
+                            thumbRevision: thumbCache.revision,
+                            isSelecting: viewModel.isSelecting,
+                            isSelected: isSelected
+                        )
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            viewModel.deleteRecord(record)
-                        } label: {
-                            Label("Hapus", systemImage: "trash")
+                        if !viewModel.isSelecting {
+                            Button(role: .destructive) {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    viewModel.deleteRecord(record)
+                                }
+                            } label: {
+                                Label("Hapus", systemImage: "trash")
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    private var selectionBottomBar: some View {
+        let count = selectedVisibleCount
+        return VStack(spacing: 0) {
+            Divider()
+            HStack {
+                Text(count == 0 ? "Pilih item untuk dihapus" : "\(count) item dipilih")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(role: .destructive) {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        viewModel.deleteSelectedRecords()
+                    }
+                } label: {
+                    Text(count > 0 ? "Hapus (\(count))" : "Hapus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(count == 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial)
         }
     }
 
@@ -187,10 +280,19 @@ struct HomeView: View {
 private struct ContinueWatchingRowView: View {
     let record: WatchRecord
     let thumbRevision: Int
+    let isSelecting: Bool
+    let isSelected: Bool
 
     var body: some View {
         let _ = thumbRevision
         HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundColor(isSelected ? .accentColor : .secondary)
+                    .transition(.opacity.combined(with: .scale))
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.purple.opacity(0.16))

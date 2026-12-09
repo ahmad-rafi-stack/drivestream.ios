@@ -4,6 +4,8 @@ import UIKit
 @MainActor
 final class HomeViewModel: ObservableObject {
     @Published var errorMessage: String?
+    @Published var isSelecting: Bool = false
+    @Published var selectedRecordIds: Set<String> = []
 
     private var hasHandledAutoReopenOnLaunch = false
 
@@ -120,8 +122,46 @@ final class HomeViewModel: ObservableObject {
         )
     }
 
+    func enterSelectionMode() {
+        selectedRecordIds.removeAll()
+        isSelecting = true
+    }
+
+    func exitSelectionMode() {
+        isSelecting = false
+        selectedRecordIds.removeAll()
+    }
+
+    func toggleSelection(for recordId: String) {
+        if selectedRecordIds.contains(recordId) {
+            selectedRecordIds.remove(recordId)
+        } else {
+            selectedRecordIds.insert(recordId)
+        }
+    }
+
+    func toggleSelectAll(in records: [WatchRecord]) {
+        let allIds = Set(records.map { $0.id })
+        if !allIds.isEmpty && selectedRecordIds.isSuperset(of: allIds) {
+            selectedRecordIds.removeAll()
+        } else {
+            selectedRecordIds = allIds
+        }
+    }
+
     func deleteRecord(_ record: WatchRecord) {
-        ActiveSessionStore.shared.deleteWatchRecord(accountId: record.accountId, fileId: record.fileId)
+        selectedRecordIds.remove(record.id)
+        let removed = ActiveSessionStore.shared.deleteWatchRecords(ids: [record.id])
+        ContinueThumbCache.shared.removeThumbnails(for: removed)
+    }
+
+    func deleteSelectedRecords() {
+        let idsToDelete = selectedRecordIds
+        guard !idsToDelete.isEmpty else { return }
+        selectedRecordIds.removeAll()
+        isSelecting = false
+        let removed = ActiveSessionStore.shared.deleteWatchRecords(ids: idsToDelete)
+        ContinueThumbCache.shared.removeThumbnails(for: removed)
     }
 
     private func presentPlayer(

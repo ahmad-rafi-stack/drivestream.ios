@@ -155,12 +155,23 @@ final class ActiveSessionStore: ObservableObject {
     }
 
     func deleteWatchRecord(accountId: String, fileId: String) {
-        let key = "\(accountId)::\(fileId)"
+        _ = deleteWatchRecords(ids: ["\(accountId)::\(fileId)"])
+    }
+
+    @discardableResult
+    func deleteWatchRecords(ids: Set<String>) -> [(accountId: String, fileId: String)] {
+        guard !ids.isEmpty else { return [] }
         cacheLock.lock()
-        let removed = watchRecordsCache.removeValue(forKey: key)
-        guard removed != nil else {
+        var removedPairs: [(accountId: String, fileId: String)] = []
+        removedPairs.reserveCapacity(ids.count)
+        for key in ids {
+            if let removed = watchRecordsCache.removeValue(forKey: key) {
+                removedPairs.append((accountId: removed.accountId, fileId: removed.fileId))
+            }
+        }
+        guard !removedPairs.isEmpty else {
             cacheLock.unlock()
-            return
+            return []
         }
         let skipEmptyOverwrite = watchRecordsHadCorruptLoad && watchRecordsCache.isEmpty
         let snapshotMap = watchRecordsCache
@@ -168,13 +179,14 @@ final class ActiveSessionStore: ObservableObject {
         cacheLock.unlock()
 
         publishWatchRecords(sortedList)
-        guard !skipEmptyOverwrite else { return }
+        guard !skipEmptyOverwrite else { return removedPairs }
 
         queue.async {
             if let data = try? self.encoder.encode(snapshotMap) {
                 try? data.write(to: self.watchRecordsURL, options: .atomic)
             }
         }
+        return removedPairs
     }
 
     func watchRecords(for accountId: String) -> [WatchRecord] {
