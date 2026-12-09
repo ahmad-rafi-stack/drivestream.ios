@@ -148,9 +148,13 @@ final class MPVEngine: PlayerEngine {
 
     func setPaused(_ paused: Bool) {
         commandQueue.async { [weak self] in
-            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            guard let self = self, !self.isShutDown else { return }
             self.userIntentIsPlaying = !paused
-            self.setPropertyFlagAsync(handle, "pause", paused)
+            self.telemetry.isPaused = paused
+            self.emitEvent(.pauseChanged(paused))
+            if let handle = self.mpvHandle {
+                self.setPropertyFlagAsync(handle, "pause", paused)
+            }
             if paused {
                 self.persistProgressIfAllowed(sync: false)
                 self.scheduleDebouncedPauseThumbnailCaptureOnCommandQueue()
@@ -711,6 +715,9 @@ final class MPVEngine: PlayerEngine {
                 guard let self = self, !self.isShutDown else { return }
                 guard let eventGen = attributedGen, eventGen == self.generation else { return }
                 self.hasFileLoadedForGeneration = true
+                if !self.userIntentIsPlaying, let h = self.mpvHandle {
+                    self.setPropertyFlagAsync(h, "pause", true)
+                }
                 DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPV_EVENT_FILE_LOADED (gen=\(eventGen))")
                 self.refreshTrackListOnCommandQueue()
                 self.emitEvent(.fileLoaded(generation: eventGen), forGeneration: eventGen)
@@ -749,7 +756,7 @@ final class MPVEngine: PlayerEngine {
                     let wasRestoring = (self.lifecycleState == .restoring)
                     self.setLifecycleStateOnCommandQueue(.ready)
                     self.emitStatus(nil)
-                    if wasRestoring, let h = self.mpvHandle {
+                    if (wasRestoring || !self.userIntentIsPlaying), let h = self.mpvHandle {
                         self.setPropertyFlagAsync(h, "pause", !self.userIntentIsPlaying)
                     }
                 }

@@ -78,6 +78,8 @@ final class VideoPlayerViewController: UIViewController {
     private var hudAutoHideWorkItem: DispatchWorkItem?
     private var toastHideWorkItem: DispatchWorkItem?
     private var isPaused = false
+    private var pendingPauseTarget: Bool?
+    private var pendingPauseSetAt: TimeInterval = 0
     private var isMuted = false
     private var isFillMode = false
     private var playbackSpeed: Double = 1.0
@@ -600,6 +602,7 @@ final class VideoPlayerViewController: UIViewController {
         loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
         loadingIndicator.color = .white
         loadingIndicator.hidesWhenStopped = true
+        loadingIndicator.isUserInteractionEnabled = false
         view.addSubview(loadingIndicator)
 
         statusStack.translatesAutoresizingMaskIntoConstraints = false
@@ -636,7 +639,7 @@ final class VideoPlayerViewController: UIViewController {
             centerPlayButton.heightAnchor.constraint(equalToConstant: 64),
 
             loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            loadingIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            loadingIndicator.bottomAnchor.constraint(equalTo: centerPlayButton.topAnchor, constant: -14),
 
             statusStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             statusStack.topAnchor.constraint(equalTo: centerPlayButton.bottomAnchor, constant: 16),
@@ -798,6 +801,9 @@ final class VideoPlayerViewController: UIViewController {
         currentVideo = video
         titleLabel.text = AppPreferences.decodeDisplayName(video.name)
         isEngineLoading = true
+        isPaused = false
+        pendingPauseTarget = nil
+        updateCenterPlayButtonIcon()
         loadingIndicator.startAnimating()
         updateStatusBanner(nil, showRetry: false)
         scrubber.reset()
@@ -957,12 +963,18 @@ final class VideoPlayerViewController: UIViewController {
             }
 
         case .pauseChanged(let paused):
+            if let target = pendingPauseTarget {
+                if paused == target {
+                    pendingPauseTarget = nil
+                } else if (CACurrentMediaTime() - pendingPauseSetAt) < 0.75 {
+                    // Drop stale queued pauseChanged emitted before user's optimistic tap to prevent icon flicker.
+                    return
+                } else {
+                    pendingPauseTarget = nil
+                }
+            }
             isPaused = paused
-            let iconName = paused ? "play.fill" : "pause.fill"
-            centerPlayButton.setImage(
-                UIImage(systemName: iconName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold)),
-                for: .normal
-            )
+            updateCenterPlayButtonIcon()
             if paused {
                 cancelHUDAutoHide()
             } else if !isScreenLocked {
@@ -1452,9 +1464,27 @@ final class VideoPlayerViewController: UIViewController {
         dismiss(animated: true)
     }
 
+    private func updateCenterPlayButtonIcon() {
+        let iconName = isPaused ? "play.fill" : "pause.fill"
+        centerPlayButton.setImage(
+            UIImage(systemName: iconName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold)),
+            for: .normal
+        )
+    }
+
     @objc private func handlePlayPauseTapped() {
-        engine?.setPaused(!isPaused)
-        scheduleHUDAutoHide()
+        let targetPaused = !isPaused
+        isPaused = targetPaused
+        pendingPauseTarget = targetPaused
+        pendingPauseSetAt = CACurrentMediaTime()
+        updateCenterPlayButtonIcon()
+
+        engine?.setPaused(targetPaused)
+        if targetPaused {
+            cancelHUDAutoHide()
+        } else if !isScreenLocked {
+            scheduleHUDAutoHide()
+        }
     }
 
     @objc private func handleMuteTapped() {
