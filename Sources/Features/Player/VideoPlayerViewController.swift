@@ -60,7 +60,6 @@ final class VideoPlayerViewController: UIViewController {
 
     // Center controls
     private let centerPlayButton = UIButton(type: .system)
-    private let loadingIndicator = UIActivityIndicatorView(style: .large)
     private let statusStack = UIStackView()
     private let statusLabel = UILabel()
     private let retryButton = UIButton(type: .system)
@@ -610,12 +609,6 @@ final class VideoPlayerViewController: UIViewController {
         centerPlayButton.addTarget(self, action: #selector(handlePlayPauseTapped), for: .touchUpInside)
         hudContainer.addSubview(centerPlayButton)
 
-        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
-        loadingIndicator.color = .white
-        loadingIndicator.hidesWhenStopped = true
-        loadingIndicator.isUserInteractionEnabled = false
-        view.addSubview(loadingIndicator)
-
         statusStack.translatesAutoresizingMaskIntoConstraints = false
         statusStack.axis = .vertical
         statusStack.alignment = .center
@@ -648,9 +641,6 @@ final class VideoPlayerViewController: UIViewController {
             centerPlayButton.centerYAnchor.constraint(equalTo: hudContainer.centerYAnchor),
             centerPlayButton.widthAnchor.constraint(equalToConstant: 64),
             centerPlayButton.heightAnchor.constraint(equalToConstant: 64),
-
-            loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            loadingIndicator.bottomAnchor.constraint(equalTo: centerPlayButton.topAnchor, constant: -14),
 
             statusStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             statusStack.topAnchor.constraint(equalTo: centerPlayButton.bottomAnchor, constant: 16),
@@ -815,7 +805,6 @@ final class VideoPlayerViewController: UIViewController {
         isPaused = false
         pendingPauseTarget = nil
         updateCenterPlayButtonIcon()
-        loadingIndicator.startAnimating()
         updateStatusBanner(nil, showRetry: false)
         scrubber.reset()
         currentPosition = startAt
@@ -977,7 +966,6 @@ final class VideoPlayerViewController: UIViewController {
         switch event {
         case .stateChanged(let state):
             isEngineLoading = (state == .loading || state == .restoring)
-            updateLoadingVisibility()
             if state == .ready {
                 updateStatusBanner(nil, showRetry: false)
             } else if state == .restoring {
@@ -996,7 +984,6 @@ final class VideoPlayerViewController: UIViewController {
             activeEngineGeneration = gen
             isEngineLoading = false
             scrubber.releaseSeekLock()
-            updateLoadingVisibility()
 
         case .timeChanged(let pos, let dur):
             currentPosition = pos
@@ -1027,18 +1014,12 @@ final class VideoPlayerViewController: UIViewController {
 
         case .telemetryUpdated(let tel):
             latestTelemetry = tel
-            if tel.isBuffering || isEngineLoading {
-                loadingIndicator.startAnimating()
-            } else {
-                loadingIndicator.stopAnimating()
-            }
             refreshDiagnosticsHUDText()
 
         case .statusMessage(let msg):
             updateStatusBanner(msg, showRetry: false)
 
         case .error(let msg):
-            loadingIndicator.stopAnimating()
             updateStatusBanner(msg, showRetry: true)
 
         case .tracksChanged(let tracks):
@@ -1075,14 +1056,6 @@ final class VideoPlayerViewController: UIViewController {
                       !match.isSelected {
                 engine?.select(match, kind: .subtitle)
             }
-        }
-    }
-
-    private func updateLoadingVisibility() {
-        if isEngineLoading {
-            loadingIndicator.startAnimating()
-        } else {
-            loadingIndicator.stopAnimating()
         }
     }
 
