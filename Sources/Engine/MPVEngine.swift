@@ -370,7 +370,7 @@ final class MPVEngine: PlayerEngine {
     /// Because MPVKit's `context_moltenvk.m` only re-reads `layer.drawableSize` inside `moltenvk_reconfig`,
     /// toggling `video-crop` (`""` <-> `"0x0+1+0"`, UPDATE_IMGPAR) triggers a fast, hwdec-preserving `vo_reconfig2`
     /// both when playing and paused, backed by `osd-width`/`osd-height` verification.
-    func notifyDrawableSizeChanged(_ size: CGSize) {
+    func notifyDrawableSizeChanged(_ size: CGSize, immediate: Bool = false) {
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
         guard w > 1, h > 1 else { return }
@@ -381,19 +381,39 @@ final class MPVEngine: PlayerEngine {
             self.lastAppliedDrawableSize = (w, h)
 
             guard previous.width > 0, previous.height > 0 else { return }
-            guard self.mpvHandle != nil,
+            guard let handle = self.mpvHandle,
                   self.hasFileLoadedForGeneration,
                   self.lifecycleState != .background else {
                 return
             }
 
+            let sizeChanged = (previous.width != w || previous.height != h)
+            if !sizeChanged {
+                if self.isOSDMatching(handle, targetWidth: w, targetHeight: h) {
+                    self.cancelPendingResizeWorkItemsOnCommandQueue()
+                    if !self.telemetry.isPaused && self.activeResizeCropNudge {
+                        self.activeResizeCropNudge = false
+                        self.setPropertyStringAsync(handle, "video-crop", "")
+                    }
+                    self.emitEvent(.videoReconfigCompleted, forGeneration: self.generation)
+                    return
+                }
+                if self.resizeVerifyWorkItem != nil || self.resizeDebounceWorkItem != nil {
+                    return
+                }
+            }
+
             self.cancelPendingResizeWorkItemsOnCommandQueue()
 
-            let work = DispatchWorkItem { [weak self] in
-                self?.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
+            if immediate {
+                self.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
+            } else {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.triggerMoltenVKReconfigOnCommandQueue(targetWidth: w, targetHeight: h)
+                }
+                self.resizeDebounceWorkItem = work
+                self.commandQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
             }
-            self.resizeDebounceWorkItem = work
-            self.commandQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
         }
     }
 
@@ -434,6 +454,7 @@ final class MPVEngine: PlayerEngine {
                 activeResizeCropNudge = false
                 setPropertyStringAsync(handle, "video-crop", "")
             }
+            emitEvent(.videoReconfigCompleted, forGeneration: generation)
             return
         }
 
@@ -469,6 +490,7 @@ final class MPVEngine: PlayerEngine {
 
             if self.isOSDMatching(handle, targetWidth: expectedW, targetHeight: expectedH) {
                 self.resizeRetryStage = 0
+                self.emitEvent(.videoReconfigCompleted, forGeneration: currentGen)
                 return
             }
 
@@ -918,6 +940,7 @@ final class MPVEngine: PlayerEngine {
                         self.activeResizeCropNudge = false
                         self.setPropertyStringAsync(h, "video-crop", "")
                     }
+                    self.emitEvent(.videoReconfigCompleted, forGeneration: eventGen)
                 }
             }
 

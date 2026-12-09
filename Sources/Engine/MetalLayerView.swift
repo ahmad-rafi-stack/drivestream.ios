@@ -31,7 +31,7 @@ final class MetalLayerView: UIView {
         return _liveCount
     }
 
-    var onDrawableSizeChanged: ((CGSize) -> Void)?
+    var onDrawableSizeChanged: ((CGSize, Bool) -> Void)?
 
     private var lastAppliedBounds: CGSize = .zero
     private var lastAppliedDrawableSize: CGSize = .zero
@@ -75,6 +75,7 @@ final class MetalLayerView: UIView {
         let scale = UIScreen.main.nativeScale
         contentScaleFactor = scale
         metalLayer.contentsScale = scale
+        metalLayer.contentsGravity = .resizeAspect
         metalLayer.framebufferOnly = true
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.backgroundColor = UIColor.black.cgColor
@@ -94,7 +95,7 @@ final class MetalLayerView: UIView {
     }
 
     /// Explicitly updates `contentsScale` and `drawableSize` in physical pixels inside a non-animated CATransaction.
-    func syncDrawableSize(reason: String, forceNotify: Bool = false) {
+    func syncDrawableSize(reason: String, forceNotify: Bool = false, immediate: Bool = false) {
         guard bounds.width.isFinite,
               bounds.height.isFinite,
               bounds.width > 1.0,
@@ -139,9 +140,9 @@ final class MetalLayerView: UIView {
                     metalLayer.drawableSize.height
                 )
             )
-            onDrawableSizeChanged?(targetDrawable)
+            onDrawableSizeChanged?(targetDrawable, immediate)
         } else if forceNotify {
-            onDrawableSizeChanged?(targetDrawable)
+            onDrawableSizeChanged?(targetDrawable, immediate)
         }
     }
 }

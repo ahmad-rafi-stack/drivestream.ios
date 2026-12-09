@@ -92,6 +92,13 @@ final class VideoPlayerViewController: UIViewController {
     private var isEngineLoading = true
     private var activeEngineGeneration: Int = 0
 
+    // Rotation fade mask state (prevents stale MoltenVK viewport corner glitch during Portrait <-> Landscape)
+    private var rotationTransitionToken: Int = 0
+    private var isRotationTransitionActive: Bool = false
+    private var rotationAnimationFinished: Bool = true
+    private var rotationReconfigCompleted: Bool = true
+    private var rotationMaskTimeoutWorkItem: DispatchWorkItem?
+
     private var isScreenLocked = false
     private var orientationModeBeforeLock: OrientationMode = .free
     private var initialRestoreLocked: Bool = false
@@ -318,13 +325,76 @@ final class VideoPlayerViewController: UIViewController {
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
+
+        let sizeChanged = abs(size.width - view.bounds.width) > 1.0 || abs(size.height - view.bounds.height) > 1.0
+        var transitionToken: Int? = nil
+
+        if sizeChanged && !hasShutDown {
+            rotationTransitionToken &+= 1
+            let token = rotationTransitionToken
+            transitionToken = token
+            isRotationTransitionActive = true
+            rotationAnimationFinished = false
+            rotationReconfigCompleted = false
+
+            videoContainerView.layer.removeAllAnimations()
+            UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.videoContainerView.alpha = 0
+            }
+
+            rotationMaskTimeoutWorkItem?.cancel()
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.finishRotationMaskIfReady(token: token, force: true)
+            }
+            rotationMaskTimeoutWorkItem = timeoutWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: timeoutWork)
+        }
+
         coordinator.animate(alongsideTransition: { [weak self] _ in
             self?.view.layoutIfNeeded()
-            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.alongside")
+            self?.currentMetalView?.syncDrawableSize(
+                reason: "VideoPlayerVC.viewWillTransition.alongside",
+                immediate: true
+            )
         }, completion: { [weak self] _ in
-            self?.view.layoutIfNeeded()
-            self?.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.viewWillTransition.completion", forceNotify: true)
+            guard let self = self else { return }
+            self.view.layoutIfNeeded()
+            self.currentMetalView?.syncDrawableSize(
+                reason: "VideoPlayerVC.viewWillTransition.completion",
+                forceNotify: true,
+                immediate: true
+            )
+            if let token = transitionToken, self.rotationTransitionToken == token {
+                self.rotationAnimationFinished = true
+                self.finishRotationMaskIfReady(token: token, force: false)
+            }
         })
+    }
+
+    private func finishRotationMaskIfReady(token: Int, force: Bool) {
+        guard isRotationTransitionActive, rotationTransitionToken == token else { return }
+        guard force || (rotationAnimationFinished && rotationReconfigCompleted) else { return }
+        isRotationTransitionActive = false
+        rotationMaskTimeoutWorkItem?.cancel()
+        rotationMaskTimeoutWorkItem = nil
+        UIView.animate(
+            withDuration: 0.14,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            self.videoContainerView.alpha = 1.0
+        }
+    }
+
+    private func resetRotationMaskImmediately() {
+        rotationTransitionToken &+= 1
+        isRotationTransitionActive = false
+        rotationAnimationFinished = true
+        rotationReconfigCompleted = true
+        rotationMaskTimeoutWorkItem?.cancel()
+        rotationMaskTimeoutWorkItem = nil
+        videoContainerView.layer.removeAllAnimations()
+        videoContainerView.alpha = 1.0
     }
 
     // MARK: - View Setup
@@ -364,8 +434,8 @@ final class VideoPlayerViewController: UIViewController {
         currentMetalView?.removeFromSuperview()
         currentMetalView = metalView
         metalView.translatesAutoresizingMaskIntoConstraints = false
-        metalView.onDrawableSizeChanged = { [weak self] newSize in
-            self?.engine?.notifyDrawableSizeChanged(newSize)
+        metalView.onDrawableSizeChanged = { [weak self] newSize, immediate in
+            self?.engine?.notifyDrawableSizeChanged(newSize, immediate: immediate)
         }
         videoContainerView.addSubview(metalView)
         NSLayoutConstraint.activate([
@@ -1078,6 +1148,12 @@ final class VideoPlayerViewController: UIViewController {
             hidePosterAnimated()
             scrubber.releaseSeekLock()
 
+        case .videoReconfigCompleted:
+            if isRotationTransitionActive {
+                rotationReconfigCompleted = true
+                finishRotationMaskIfReady(token: rotationTransitionToken, force: false)
+            }
+
         case .timeChanged(let pos, let dur):
             currentPosition = pos
             if dur > 0 { currentDuration = dur }
@@ -1695,6 +1771,8 @@ final class VideoPlayerViewController: UIViewController {
         skipCommitWorkItem?.cancel()
         posterFallbackTask?.cancel()
         posterFallbackTask = nil
+        rotationMaskTimeoutWorkItem?.cancel()
+        rotationMaskTimeoutWorkItem = nil
         externalSubTask?.cancel()
         manualSubTask?.cancel()
         playlistLoader?.cancel()
@@ -1706,6 +1784,7 @@ final class VideoPlayerViewController: UIViewController {
         guard !hasShutDown else { return }
         hasShutDown = true
         restoreScreenBrightnessIfAdjusted()
+        resetRotationMaskImmediately()
         setScrubTimePillVisible(false, animated: false)
         cancelTimersAndTasks()
         posterImageView.image = nil

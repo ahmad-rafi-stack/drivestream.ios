@@ -143,6 +143,7 @@ enum PlayerEvent {
     case stateChanged(EngineLifecycleState)
     case fileLoaded(generation: Int)
     case playbackRestart(generation: Int)
+    case videoReconfigCompleted
     case timeChanged(position: Double, duration: Double)
     case pauseChanged(Bool)
     case tracksChanged([MediaTrack])
