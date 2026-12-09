@@ -94,6 +94,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-spm-
 
+      - name: Validate GDRIVE_CLIENT_ID secret
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          TRIMMED=$(printf '%s' "${GDRIVE_CLIENT_ID:-}" | tr -d '[:space:]')
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [ -z "$TRIMMED" ]; then
+              echo "::error::GDRIVE_CLIENT_ID secret is empty on release tag $GITHUB_REF"
+              exit 1
+            fi
+          fi
+          if [ -n "$TRIMMED" ] && [[ "$TRIMMED" != *.apps.googleusercontent.com ]]; then
+            echo "::error::GDRIVE_CLIENT_ID must end with .apps.googleusercontent.com"
+            exit 1
+          fi
+          echo "PASS: GDRIVE_CLIENT_ID validation succeeded."
+
       - name: Build unsigned iOS app
         env:
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
@@ -231,4 +250,4 @@ jobs:
         with:
           name: DriveStream.ipa
           path: build/DriveStream.ipa
-          retention-days: 14
+          retention-days: 1
