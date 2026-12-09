@@ -283,8 +283,22 @@ private struct ContinueWatchingRowView: View {
     let isSelecting: Bool
     let isSelected: Bool
 
+    @State private var thumbnail: UIImage?
+
+    init(record: WatchRecord, thumbRevision: Int, isSelecting: Bool, isSelected: Bool) {
+        self.record = record
+        self.thumbRevision = thumbRevision
+        self.isSelecting = isSelecting
+        self.isSelected = isSelected
+        _thumbnail = State(
+            initialValue: ContinueThumbCache.shared.cachedThumbnail(
+                accountId: record.accountId,
+                fileId: record.fileId
+            )
+        )
+    }
+
     var body: some View {
-        let _ = thumbRevision
         HStack(spacing: 12) {
             if isSelecting {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -297,7 +311,7 @@ private struct ContinueWatchingRowView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.purple.opacity(0.16))
 
-                if let thumb = ContinueThumbCache.shared.loadThumbnail(accountId: record.accountId, fileId: record.fileId) {
+                if let thumb = thumbnail {
                     Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()
@@ -348,5 +362,20 @@ private struct ContinueWatchingRowView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+        .task(id: "\(record.id)|\(thumbRevision)") {
+            if let mem = ContinueThumbCache.shared.cachedThumbnail(accountId: record.accountId, fileId: record.fileId) {
+                if thumbnail !== mem {
+                    thumbnail = mem
+                }
+                return
+            }
+            let loaded = await ContinueThumbCache.shared.loadThumbnailAsync(
+                accountId: record.accountId,
+                fileId: record.fileId
+            )
+            if !Task.isCancelled {
+                thumbnail = loaded
+            }
+        }
     }
 }

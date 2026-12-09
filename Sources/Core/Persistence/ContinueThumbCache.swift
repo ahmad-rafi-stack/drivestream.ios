@@ -57,6 +57,13 @@ final class ContinueThumbCache: ObservableObject {
         return thumbsDirURL.appendingPathComponent("\(prefix)_\(safeId).jpg")
     }
 
+    /// Pure in-memory lookup (0ms, zero disk I/O) safe to call inside SwiftUI `body` / `init`.
+    func cachedThumbnail(accountId: String, fileId: String) -> UIImage? {
+        guard !accountId.isEmpty else { return nil }
+        let key = Self.memoryKey(accountId: accountId, fileId: fileId)
+        return memoryCache.object(forKey: key)
+    }
+
     func loadThumbnail(accountId: String, fileId: String) -> UIImage? {
         guard !accountId.isEmpty else { return nil }
         let key = Self.memoryKey(accountId: accountId, fileId: fileId)
@@ -70,6 +77,31 @@ final class ContinueThumbCache: ObservableObject {
         }
         storeInMemory(img, forKey: key)
         return img
+    }
+
+    /// Loads thumbnail from memory cache immediately, or decodes from disk off the main thread on miss.
+    func loadThumbnailAsync(accountId: String, fileId: String) async -> UIImage? {
+        guard !accountId.isEmpty else { return nil }
+        let key = Self.memoryKey(accountId: accountId, fileId: fileId)
+        if let mem = memoryCache.object(forKey: key) {
+            return mem
+        }
+        let url = thumbnailURL(accountId: accountId, fileId: fileId)
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self, fileManager] in
+                guard let self = self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                guard fileManager.fileExists(atPath: url.path),
+                      let img = UIImage(contentsOfFile: url.path) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.storeInMemory(img, forKey: key)
+                continuation.resume(returning: img)
+            }
+        }
     }
 
     func saveThumbnail(_ image: UIImage, accountId: String, fileId: String, quality: CGFloat = 0.72) {
