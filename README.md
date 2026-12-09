@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.0.0-111827?style=flat-square" alt="v1.0.0" />
   <img src="https://img.shields.io/badge/iOS-15.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 15.0+" />
   <img src="https://img.shields.io/badge/Swift-5.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5.0" />
   <img src="https://img.shields.io/badge/Engine-MPVKit%20%2F%20libmpv-6C3483?style=flat-square" alt="MPVKit / libmpv" />
@@ -17,44 +18,48 @@
 
 ---
 
-## Fitur Utama
+## Fitur Utama (`v1.0.0`)
 
 ### Streaming Google Drive (MKV/MP4 + Subtitle Utuh)
 - Berbasis **MPVKit** (`libmpv` + `FFmpeg` + `libass` + `libplacebo` + `MoltenVK`) dengan akselerasi perangkat keras `hwdec=videotoolbox,videotoolbox-copy` dan renderer `vo=gpu-next`.
-- Streaming langsung dari Google Drive via protokol kustom `drive://` (`DriveByteSource` + `mpv_stream_cb`) menggunakan HTTP Range request tanpa perlu mengunduh file penuh.
-- Mendukung penuh **subtitle tertanam** (`.ass`/`.ssa` lengkap dengan styling & posisi, `.srt`, `.vtt`, hingga PGS) serta **deteksi otomatis subtitle eksternal** di folder yang sama (prioritas bahasa Indonesia/Inggris, juga tersedia tombol pemilih manual).
+- Streaming langsung dari Google Drive via protokol kustom `drive://` (`DriveByteSource` + `mpv_stream_cb`) menggunakan HTTP Range `4 MiB` (1 prefetch + pin blok awal/akhir) tanpa perlu mengunduh file penuh; `open()` langsung 0-network saat ukuran file sudah diketahui dengan fallback metadata *lazy* yang selalu dapat dibatalkan seketika.
+- Atribusi event mpv secara ketat melalui `playlist_entry_id` & penandaan generasi stream agar perpindahan episode cepat (Next/Prev) bebas kontaminasi state.
+- Mendukung penuh **subtitle tertanam** (`.ass`/`.ssa` lengkap dengan styling & posisi, `.srt`, `.vtt`, hingga PGS) serta **deteksi otomatis subtitle eksternal** di folder yang sama (prioritas bahasa Indonesia/Inggris, dilengkapi pemilih manual).
 
-### Anti-Putus & Ramah RAM 3 GB
-- **Simpan posisi tonton real-time** (`ActiveSessionStore`) untuk resume akurat setelah keluar, berpindah aplikasi, maupun cold-start pasca jetsam iOS (pemulihan 1-ketuk).
-- **Single-flight OAuth refresh** (`TokenManager`) dengan manajemen kedaluwarsa otomatis—mencegah badai refresh 401 saat beberapa request berjalan bersamaan.
-- **Pemulihan jaringan otomatis** (`NWPathMonitor`): menahan pemutaran dengan aman saat Wi-Fi/seluler terputus dan melanjutkannya kembali otomatis begitu koneksi pulih.
-- **Background memory trim**: memangkas demuxer cache (`8MiB`/`4MiB`), menonaktifkan output video (`vid=no`), dan mengosongkan cache gambar sementara saat masuk background agar tidak mudah diterminasi sistem pada RAM 3 GB.
+### Anti-Putus, Ketahanan Data & Ramah RAM 3 GB
+- **Pemulihan background mulus & simpan posisi real-time (`ActiveSessionStore`):** membatalkan soket basi saat masuk background dan langsung menyambung ulang mulus saat kembali ke foreground sesuai status terakhir (Playing tetap Playing, Pause tetap Pause), ditambah pemulihan cold-start 1-ketuk pasca jetsam iOS.
+- **Single-flight OAuth refresh (`TokenManager`):** mencegah badai refresh 401 paralel, melakukan retry aman untuk gangguan jaringan transien, dan mengecualikan waktu app tersuspend dari jendela gagal 60 detik.
+- **Pemulihan jaringan otomatis (`NWPathMonitor`):** menahan pemutaran dengan aman saat Wi-Fi/seluler terputus dan melanjutkannya otomatis begitu koneksi pulih.
+- **Background memory trim & pengamanan RAM 3 GB:** memangkas demuxer cache (`8MiB`/`4MiB`), menonaktifkan output video (`vid=no`), dan mengosongkan cache memori gambar saat masuk background, menerima memory warning, maupun saat membuka pemutar video.
+- **Perlindungan berkas JSON korup (`JSONPersistenceGuard`):** otomatis mencadangkan berkas lokal yang korup ke `.corrupt.<timestamp>.json` (maks. 2 cadangan) dengan decoding toleran per-entri untuk `WatchRecord` agar riwayat tontonan tidak pernah tertimpa kosong.
 
 ### Pemutar Video Modern
-- **Gestur presisi tanpa getaran (bebas haptic):**
+- **Tampilan bersih & responsif (bebas haptic & bebas spinner bulat pengganggu):**
+  - Tombol **Play/Pause optimistis** tetap responsif kapan saja termasuk saat loading/buffering tanpa kedipan ikon.
   - Ketuk ganda akumulatif sisi kiri/kanan (`-10s` / `+10s`, zona 30% / 40% / 30%).
   - Tahan sisi kanan layar untuk mempercepat sementara ke **`2x`** (otomatis kembali ke kecepatan semula saat dilepas).
-  - Geser vertikal tepi kiri untuk **Kecerahan** dan tepi kanan untuk **Volume**, dengan indikator **bar vertikal ramping gaya VLC** di pinggir layar agar tidak menutupi area tengah video.
+  - Geser vertikal tepi kiri untuk **Kecerahan** (dengan **pemulihan kecerahan otomatis** saat keluar player) dan tepi kanan untuk **Volume**, dilengkapi **bar vertikal ramping gaya VLC** di pinggir layar serta **dukungan tombol volume fisik** via KVO `outputVolume` (otomatis unmute hanya saat volume dinaikkan).
   - **Pinch-to-zoom 1x–4x** lengkap dengan **pan/geser 60fps** serta tombol **Fit / Fill**.
-- **Scrubber ramping 44pt anti-jumpback**, tombol **Episode Sebelumnya / Berikutnya** dalam satu folder, serta **memori preferensi track Audio & Subtitle per folder** (`FolderTrackPreferencesStore`).
+- **Scrubber ramping 44pt anti-jumpback**, tombol **Episode Sebelumnya / Berikutnya** dalam satu folder, serta **memori preferensi track Audio & Subtitle per akun & per folder** (`FolderTrackPreferencesStore` dengan migrasi otomatis preferensi lama).
 
 ### Kunci Orientasi & Kunci Layar (Screen Lock)
-- **Pengunci Orientasi 3-mode** (`OrientationLockManager`): otomatis, kunci Portrait, atau kunci Landscape—tetap dapat masuk mode Landscape meskipun *Portrait Orientation Lock* sistem iOS sedang aktif.
-- **Screen Lock anti-tembus** (`ScreenLockOverlayView`): menonaktifkan seluruh gestur dan kontrol selama menonton; ketuk layar memunculkan tombol gembok selama 2,5 detik, lalu tahan selama 0,7 detik (dengan indikator cincin progres melingkar) untuk membuka kunci.
+- **Pengunci Orientasi 3-mode (`OrientationLockManager`):** otomatis, kunci Portrait, atau kunci Landscape—tetap dapat masuk mode Landscape meskipun *Portrait Orientation Lock* sistem iOS sedang aktif.
+- **Screen Lock anti-tembus (`ScreenLockOverlayView`):** menonaktifkan seluruh gestur dan kontrol selama menonton; ketuk layar memunculkan tombol gembok selama 2,5 detik, lalu tahan selama 0,7 detik (dengan indikator cincin progres melingkar) untuk membuka kunci.
 
-### Multi-Akun, Beranda & Jelajah Bersih
-- **Multi-Akun Google OAuth 2.0 PKCE** (`drive.readonly`) dengan penyimpanan token aman di **iOS Keychain**.
-- **Tab Beranda (*Lanjutkan Menonton*)**: menampilkan riwayat tontonan terbaru lengkap dengan **thumbnail adegan terakhir yang ditonton** (diambil dari frame `screenshot-raw` → JPEG `320px`).
-- **Tab Jelajah bersih**: otomatis menyaring hanya **Folder, Video, dan Foto** (menyembunyikan dokumen/PDF/file non-media), mendukung fitur **Sembunyikan Folder**, tampilan Daftar/Grid, pengurutan, dan **pencarian real-time** (debounce `380 ms`).
-- **Photo Viewer cepat 2 lapis**: pratinjau instan `=s1600` yang dilanjutkan dengan decode `ImageIO` hingga `2048 px` yang menghormati orientasi EXIF, lengkap dengan swipe antar foto dan zoom.
+### Multi-Akun, Beranda, Jelajah & Privasi
+- **Multi-Akun Google OAuth 2.0 PKCE (`drive.readonly`)** dengan penyimpanan token aman di **iOS Keychain** (`AfterFirstUnlockThisDeviceOnly`), isolasi cache per `accountId`, dan pembersihan total seluruh token, riwayat, sesi aktif, folder tersembunyi, preferensi track, serta cache saat akun dihapus.
+- **Tab Beranda (*Lanjutkan Menonton*) & Jelajah:** menampilkan riwayat tontonan terbaru beserta **thumbnail adegan terakhir** (`screenshot-raw` → JPEG `320px`) baik di Beranda maupun di Jelajah.
+- **Tab Jelajah bersih & tangguh:** menyaring hanya **Folder, Video, dan Foto** (menyembunyikan PDF/ZIP/RAR/SRT sambil tetap memuat subtitle otomatis), mendukung **Sembunyikan Folder**, tampilan Daftar/Grid lengkap dengan **tombol refresh khusus mode Grid** untuk iOS 15, toleran terhadap shortcut Drive rusak, pengurutan, dan **pencarian real-time** (debounce `380 ms`).
+- **Photo Viewer cepat 2 lapis:** pratinjau instan `=s1600` yang ditingkatkan ke decode `ImageIO` hingga `2048 px` (menghormati EXIF) dengan pembatasan decode paralel serta pembatalan prefetch saat memory warning.
+- **Diagnostik ringkas & aman privasi:** HUD diagnostik opsional di player serta ekspor log ringkas (level `warn` libmpv, maks. 1.500 baris terbaru) dengan penyensoran otomatis untuk token OAuth, header `Authorization`/`Bearer`, `code_verifier`, dan alamat email.
 
 ---
 
 ## Target Perangkat & Arsitektur
 
-- **Target Utama:** iPhone 7 Plus (Apple A10, `arm64`, RAM 3 GB, iOS 15.0–15.8.8) dan perangkat iOS 15.0+ lainnya (arm64).
+- **Target Utama:** iPhone 7 Plus (Apple A10, `arm64`, RAM 3 GB, iOS 15.0–15.8.8) dan perangkat iOS 15.0+ lainnya (`arm64`).
 - **Arsitektur Hibrida:** **UIKit** untuk siklus hidup window, penguncian orientasi, pemutar video (`VideoPlayerViewController`), dan penampil foto (`PhotoPagerViewController`); **SwiftUI** (`NavigationView` `.stack`) untuk antarmuka utama (`HomeView`, `DriveBrowserView`, `SettingsView`).
-- **Isolasi Engine:** `import Libmpv` dibatasi ketat hanya di dalam `Sources/Engine/` sehingga lapisan UI, jaringan, dan autentikasi tetap terpisah bersih.
+- **Isolasi Engine:** `import Libmpv` dibatasi ketat hanya di dalam `Sources/Engine/` (diverifikasi otomatis oleh `scripts/preflight.py`).
 
 ```text
 Sources/
@@ -63,9 +68,9 @@ Sources/
 │   ├── Auth/               # OAuthPKCEClient, TokenManager, AccountStore, KeychainStore, OAuthModels
 │   ├── Diagnostics/        # DiagnosticLogger, SessionMarker, SystemMetricsMonitor
 │   ├── Drive/              # DriveAPIClient, DriveItem
-│   ├── Media/              # DriveImagePipeline (cache thumbnail & decode ImageIO)
+│   ├── Media/              # DriveImagePipeline (cache per-akun & decode ImageIO)
 │   └── Persistence/        # ActiveSessionStore, AppPreferences, ContinueThumbCache,
-│                           # FolderTrackPreferencesStore, HiddenFoldersStore
+│                           # FolderTrackPreferencesStore, HiddenFoldersStore, JSONPersistenceGuard
 ├── Engine/                 # PlayerEngine, MPVEngine, MetalLayerView, MPVStreamBridge (Libmpv)
 ├── Streaming/              # ByteStreamSource, DriveByteSource (HTTP Range + drive://)
 ├── Features/
@@ -84,7 +89,7 @@ Sources/
 
 ## Panduan Build Sendiri (Tanpa Mac via GitHub Actions + TrollStore)
 
-Proyek ini menggunakan **XcodeGen** (`project.yml`) dan workflow **GitHub Actions** (`.github/workflows/build-ipa.yml`) untuk membangun IPA `arm64` yang sudah di-fake-sign menggunakan `ldid` beserta entitlements TrollStore (`Signing/DriveStream.entitlements`).
+Proyek ini menggunakan **XcodeGen** (`project.yml`) dan workflow **GitHub Actions** (`.github/workflows/build-ipa.yml`) untuk membangun IPA `arm64` yang di-fake-sign dengan `ldid` beserta entitlements TrollStore (`Signing/DriveStream.entitlements`), dilengkapi validasi wajib `GDRIVE_CLIENT_ID` pada tag rilis `v*` serta masa simpan artefak **`1 hari`** (`retention-days: 1`).
 
 ### 1. Siapkan OAuth Client di Google Cloud Console
 1. Buka [Google Cloud Console](https://console.cloud.google.com/) dan buat proyek baru (atau pilih proyek yang ada).
@@ -110,7 +115,7 @@ Workflow **`Build DriveStream IPA`** berjalan otomatis pada runner `macos-15` sa
 - Anda menjalankannya secara manual dari tab **Actions → Build DriveStream IPA → Run workflow** (`workflow_dispatch`), atau
 - Anda melakukan push tag berawalan `v*` (misalnya `git tag v1.0.0 && git push origin v1.0.0`).
 
-Setelah selesai, unduh artefak **`DriveStream.ipa`** pada halaman ringkasan workflow (tersedia selama 14 hari).
+Setelah selesai, segera unduh artefak **`DriveStream.ipa`** pada halaman ringkasan workflow (tersedia selama **1 hari**).
 
 ### 4. Instalasi via TrollStore & Login Google
 1. Kirim file `DriveStream.ipa` ke iPhone (via AirDrop, Files, Telegram, dsb.) lalu buka dengan **TrollStore** untuk menginstal.
@@ -122,4 +127,4 @@ Setelah selesai, unduh artefak **`DriveStream.ipa`** pada halaman ringkasan work
 ## Kredit & Catatan Lisensi
 
 - Engine pemutaran video menggunakan [**MPVKit**](https://github.com/mpvkit/MPVKit) (`v1.0.0`, distribusi **LGPL**) yang memaketkan `libmpv` (`v0.41.0`), `FFmpeg` (`n8.1.2`), `libass` (`0.17.5`), `libplacebo` (`7.360.1`), dan `MoltenVK` (`1.4.2`).
-- **Privasi & Keamanan:** Repositori ini **tidak menyimpan token, kredensial, maupun Client ID** apa pun. `GDRIVE_CLIENT_ID` disuntikkan hanya saat proses build melalui GitHub Secrets, dan seluruh token akun pengguna disimpan lokal di iOS Keychain perangkat.
+- **Privasi & Keamanan:** Repositori ini **tidak menyimpan token, kredensial, maupun Client ID** apa pun. `GDRIVE_CLIENT_ID` disuntikkan hanya saat proses build melalui GitHub Secrets, seluruh token akun pengguna disimpan lokal di iOS Keychain perangkat, dan log diagnostik disensor otomatis dari token serta alamat email sebelum diekspor.
