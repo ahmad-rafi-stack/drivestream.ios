@@ -66,9 +66,17 @@ final class VideoPlayerViewController: UIViewController {
     private let rightControlsStack = UIStackView()
     private let audioButton = UIButton(type: .system)
     private let subtitleButton = UIButton(type: .system)
+    private let recordButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
     private let fillButton = UIButton(type: .system)
     private let lockButton = UIButton(type: .system)
+
+    // 720p Clip Recording state (Opsi 2A: 100% clean full-screen clip, single tap 0ms to stop)
+    private let clipRecorder = ClipRecorderManager()
+    private var isRecordingClip = false
+    private var isStartingClipRecord = false
+    private var orientationModeBeforeRecording: OrientationMode?
+    private var canvasTapGesture: UITapGestureRecognizer!
 
     // Center controls
     private let centerPlayButton = UIButton(type: .system)
@@ -320,6 +328,9 @@ final class VideoPlayerViewController: UIViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        if isRecordingClip || isStartingClipRecord {
+            stopClipRecording(reason: "memoryWarning", saveResult: true)
+        }
         if posterImageView.isHidden || !isEngineLoading {
             posterImageView.image = nil
         }
@@ -481,6 +492,7 @@ final class VideoPlayerViewController: UIViewController {
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
         tap.delegate = self
+        canvasTapGesture = tap
         gestureSurface.addGestureRecognizer(tap)
 
         // 2. Right-side 40% long-press >= 0.35s for 2x speed hold (tight allowableMovement so vertical volume swipe never conflicts)
@@ -688,23 +700,24 @@ final class VideoPlayerViewController: UIViewController {
         // Distinct `headphones` icon for Audio Track so it never confuses with bottom bar's Mute icon
         configureIconButton(audioButton, systemName: "headphones", pointSize: 16, action: #selector(handleAudioTapped))
         configureIconButton(subtitleButton, systemName: "captions.bubble", pointSize: 16, action: #selector(handleSubtitleTapped))
+        configureIconButton(recordButton, systemName: "record.circle", pointSize: 16, action: #selector(handleRecordClipTapped))
         configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
         configureIconButton(lockButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockTapped))
 
         speedButton.setTitle("1x", for: .normal)
         speedButton.setTitleColor(.white, for: .normal)
         speedButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
-        speedButton.contentEdgeInsets = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
+        speedButton.contentEdgeInsets = UIEdgeInsets(top: 10, left: 6, bottom: 10, right: 6)
         speedButton.addTarget(self, action: #selector(handleSpeedTapped), for: .touchUpInside)
 
         // Tightly grouped trailing controls so there is never an awkward gap in Landscape or Portrait
         rightControlsStack.translatesAutoresizingMaskIntoConstraints = false
         rightControlsStack.axis = .horizontal
-        rightControlsStack.spacing = 2
+        rightControlsStack.spacing = 1
         rightControlsStack.alignment = .center
         rightControlsStack.setContentHuggingPriority(.required, for: .horizontal)
         rightControlsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        [audioButton, subtitleButton, speedButton, fillButton, lockButton].forEach {
+        [audioButton, subtitleButton, recordButton, speedButton, fillButton, lockButton].forEach {
             $0.setContentHuggingPriority(.required, for: .horizontal)
             $0.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightControlsStack.addArrangedSubview($0)
@@ -917,7 +930,7 @@ final class VideoPlayerViewController: UIViewController {
         let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
         button.setImage(UIImage(systemName: systemName, withConfiguration: cfg), for: .normal)
         button.tintColor = .white
-        button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
@@ -1002,6 +1015,9 @@ final class VideoPlayerViewController: UIViewController {
         initialDuration: Double = 0,
         preloadedPoster: UIImage? = nil
     ) {
+        if isRecordingClip || isStartingClipRecord {
+            stopClipRecording(reason: "episodeSwitch", saveResult: true)
+        }
         currentVideo = video
         titleLabel.text = AppPreferences.decodeDisplayName(video.name)
         isEngineLoading = true
@@ -1149,14 +1165,22 @@ final class VideoPlayerViewController: UIViewController {
         let nc = NotificationCenter.default
         lifecycleObservers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.scrubber.cancelActiveScrub()
-                self?.setScrubTimePillVisible(false, animated: false)
-                self?.syncEngineUIState()
-                self?.engine?.handleWillResignActive()
+                guard let self = self else { return }
+                if self.isRecordingClip || self.isStartingClipRecord {
+                    self.stopClipRecording(reason: "willResignActive", saveResult: true)
+                }
+                self.scrubber.cancelActiveScrub()
+                self.setScrubTimePillVisible(false, animated: false)
+                self.syncEngineUIState()
+                self.engine?.handleWillResignActive()
             },
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.syncEngineUIState()
-                self?.engine?.handleDidEnterBackground()
+                guard let self = self else { return }
+                if self.isRecordingClip || self.isStartingClipRecord {
+                    self.stopClipRecording(reason: "didEnterBackground", saveResult: false)
+                }
+                self.syncEngineUIState()
+                self.engine?.handleDidEnterBackground()
             },
             nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.engine?.handleWillEnterForeground()
@@ -1300,7 +1324,14 @@ final class VideoPlayerViewController: UIViewController {
     // MARK: - 60fps Canvas Gestures (No Haptics, Tight Double-Tap, Smooth Zoom Pan)
 
     @objc private func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
-        guard !isScreenLocked else { return }
+        // Opsi 2A: Instant 0ms stop on single tap anywhere during clean clip recording (bypasses 0.24s double-tap timer & keeps HUD hidden).
+        if isRecordingClip {
+            singleTapWorkItem?.cancel()
+            singleTapWorkItem = nil
+            stopClipRecording(reason: "tap", saveResult: true)
+            return
+        }
+        guard !isScreenLocked, !isStartingClipRecord else { return }
 
         let location = gesture.location(in: gestureSurface)
         let width = max(1.0, gestureSurface.bounds.width)
@@ -1876,7 +1907,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func updateSkipPillsForCurrentPosition(allowAutoSkip: Bool) {
-        guard !hasShutDown, !isScreenLocked else {
+        guard !hasShutDown, !isScreenLocked, !isRecordingClip, !isStartingClipRecord else {
             activeChapterSkipSegment = nil
             setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
             setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
@@ -2022,11 +2053,143 @@ final class VideoPlayerViewController: UIViewController {
         scheduleHUDAutoHide()
     }
 
+    // MARK: - 720p Short Clip Recording (ReplayKit + AVAssetWriter + Photos, Opsi 2A Clean Screen)
+
+    @objc private func handleRecordClipTapped() {
+        guard !hasShutDown else { return }
+        if isRecordingClip {
+            stopClipRecording(reason: "button", saveResult: true)
+            return
+        }
+        guard !isStartingClipRecord else { return }
+        guard !isEngineLoading else {
+            showToast("Tunggu video siap diputar")
+            return
+        }
+
+        isStartingClipRecord = true
+        cancelHUDAutoHide()
+
+        // Pin current orientation so AVAssetWriter dimensions stay locked for the entire clip
+        if !isScreenLocked {
+            orientationModeBeforeRecording = OrientationLockManager.shared.mode
+            OrientationLockManager.shared.pinCurrentOrientation(viewController: self)
+        }
+
+        // Opsi 2A: Hide ALL overlays cleanly BEFORE ReplayKit starts capturing frames
+        hudVisible = false
+        hudContainer.isUserInteractionEnabled = false
+        hudContainer.layer.removeAllAnimations()
+        hudContainer.alpha = 0
+        toastHideWorkItem?.cancel()
+        toastLabel.layer.removeAllAnimations()
+        toastLabel.alpha = 0
+        speed2xPill.alpha = 0
+        setScrubTimePillVisible(false, animated: false)
+        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
+        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
+        diagHUDContainer.isHidden = true
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+
+        clipRecorder.startRecording(
+            onStarted: { [weak self] in
+                guard let self = self else { return }
+                self.isStartingClipRecord = false
+                self.isRecordingClip = true
+                self.recordButton.tintColor = .systemRed
+            },
+            onAutoMaxDurationReached: { [weak self] in
+                self?.stopClipRecording(reason: "maxDuration3m", saveResult: true)
+            },
+            onError: { [weak self] error in
+                guard let self = self else { return }
+                self.isStartingClipRecord = false
+                self.isRecordingClip = false
+                self.restoreUIAfterClipRecording(showHUD: true)
+                self.showToast(error.localizedDescription)
+            }
+        )
+    }
+
+    private func stopClipRecording(reason: String, saveResult: Bool) {
+        guard isRecordingClip || isStartingClipRecord else { return }
+        isRecordingClip = false
+        isStartingClipRecord = false
+        recordButton.tintColor = .white
+
+        clipRecorder.stopRecording { [weak self] result in
+            guard let self = self else { return }
+            let shouldShowHUD = (reason == "tap" || reason == "button" || reason == "maxDuration3m") && !self.hasShutDown
+            self.restoreUIAfterClipRecording(showHUD: shouldShowHUD)
+
+            switch result {
+            case .success(let output):
+                guard saveResult else {
+                    try? FileManager.default.removeItem(at: output.url)
+                    return
+                }
+                let formattedDur = AppPreferences.formatClock(output.duration)
+                self.clipRecorder.saveClipToPhotos(fileURL: output.url) { [weak self] saveOutcome in
+                    guard let self = self else { return }
+                    switch saveOutcome {
+                    case .savedToPhotos:
+                        if !self.hasShutDown {
+                            let prefix = (reason == "maxDuration3m") ? "Batas 3 mnt • " : ""
+                            self.showToast("\(prefix)Klip tersimpan ke Foto (\(formattedDur))")
+                        }
+                    case .needsShareFallback(let fileURL, _):
+                        if !self.hasShutDown, self.presentedViewController == nil {
+                            self.presentClipShareFallback(fileURL: fileURL)
+                        } else {
+                            try? FileManager.default.removeItem(at: fileURL)
+                        }
+                    }
+                }
+            case .failure(let error):
+                if saveResult && !self.hasShutDown {
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func restoreUIAfterClipRecording(showHUD: Bool) {
+        recordButton.tintColor = .white
+        if AppPreferences.shared.showPlayerDiagnosticsHUD {
+            diagHUDContainer.isHidden = false
+        }
+        if let savedMode = orientationModeBeforeRecording {
+            orientationModeBeforeRecording = nil
+            if !isScreenLocked && !hasShutDown {
+                OrientationLockManager.shared.applyMode(savedMode, viewController: self)
+            }
+        }
+        if showHUD && !isScreenLocked && !hasShutDown {
+            setHUDVisible(true)
+        }
+        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
+    }
+
+    private func presentClipShareFallback(fileURL: URL) {
+        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        activityVC.completionWithItemsHandler = { _, _, _, _ in
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = recordButton
+            popover.sourceRect = recordButton.bounds
+        }
+        present(activityVC, animated: true)
+    }
+
     // MARK: - Button Actions
 
     @objc private func handleCloseTapped() {
         guard !hasShutDown else { return }
         hasShutDown = true
+        if isRecordingClip || isStartingClipRecord {
+            stopClipRecording(reason: "close", saveResult: false)
+        }
         restoreScreenBrightnessIfAdjusted()
         resetRotationMaskImmediately()
         setScrubTimePillVisible(false, animated: false)
@@ -2254,6 +2417,9 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if isScreenLocked {
             return false
+        }
+        if isRecordingClip || isStartingClipRecord {
+            return gestureRecognizer === canvasTapGesture
         }
         if gestureRecognizer === zoomPanGesture {
             return zoomScale > 1.01

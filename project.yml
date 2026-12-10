@@ -36,6 +36,7 @@ targets:
       properties:
         CFBundleDisplayName: DriveStream
         GDriveClientID: $(GDRIVE_CLIENT_ID)
+        NSPhotoLibraryAddUsageDescription: DriveStream memerlukan izin menambahkan video agar klip rekaman dapat disimpan ke Galeri Foto.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
