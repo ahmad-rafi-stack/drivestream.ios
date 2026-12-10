@@ -30,6 +30,15 @@ final class VideoPlayerViewController: UIViewController {
     private let brightnessEdgeBar = VerticalAdjustHUDView(kind: .brightness)
     private let volumeEdgeBar = VerticalAdjustHUDView(kind: .volume)
 
+    // Floating chapter skip pill (independent of HUD for real OP/ED chapters) & manual +85s pill (follows HUD)
+    private let chapterSkipPillButton = UIButton(type: .system)
+    private let manualSkipOPButton = UIButton(type: .system)
+    private var currentChapters: [MediaChapter] = []
+    private var detectedSkipSegments: [SkipSegment] = []
+    private var autoSkippedChapterIndices: Set<Int> = []
+    private var activeChapterSkipSegment: SkipSegment?
+    private var hasUsedManualSkipOPForCurrentVideo = false
+
     // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
     private var mpvFallbackVolume: Float = 1.0
@@ -548,6 +557,9 @@ final class VideoPlayerViewController: UIViewController {
         view.addSubview(brightnessEdgeBar)
         view.addSubview(volumeEdgeBar)
 
+        configureSkipPillButton(chapterSkipPillButton, action: #selector(handleChapterSkipPillTapped))
+        view.addSubview(chapterSkipPillButton)
+
         NSLayoutConstraint.activate([
             speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
             speed2xPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -561,7 +573,11 @@ final class VideoPlayerViewController: UIViewController {
             brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
 
             volumeEdgeBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -22),
-            volumeEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            volumeEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            chapterSkipPillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            chapterSkipPillButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -92),
+            chapterSkipPillButton.heightAnchor.constraint(equalToConstant: 36)
         ])
     }
 
@@ -801,6 +817,7 @@ final class VideoPlayerViewController: UIViewController {
         scrubber.onScrubEnded = { [weak self] finalTarget in
             guard let self = self else { return }
             self.setScrubTimePillVisible(false)
+            self.markSkipSegmentAsManualIfInside(position: finalTarget)
             self.engine?.endScrubbing(seekTo: finalTarget)
             self.scheduleHUDAutoHide()
         }
@@ -824,6 +841,9 @@ final class VideoPlayerViewController: UIViewController {
         scrubTimePill.alpha = 0
         scrubTimePill.isUserInteractionEnabled = false
         hudContainer.addSubview(scrubTimePill)
+
+        configureSkipPillButton(manualSkipOPButton, action: #selector(handleManualSkipOPTapped))
+        hudContainer.addSubview(manualSkipOPButton)
 
         timeLabel.text = "00:00 / 00:00"
         timeLabel.textColor = .white
@@ -868,11 +888,29 @@ final class VideoPlayerViewController: UIViewController {
             scrubTimePill.heightAnchor.constraint(equalToConstant: 26),
             scrubTimePillCenterXConstraint,
 
+            manualSkipOPButton.trailingAnchor.constraint(equalTo: hudContainer.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            manualSkipOPButton.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
+            manualSkipOPButton.heightAnchor.constraint(equalToConstant: 36),
+
             bottomStack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 10),
             bottomStack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -6),
             bottomStack.leadingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottomStack.trailingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.trailingAnchor, constant: -12)
         ])
+    }
+
+    private func configureSkipPillButton(_ button: UIButton, action: Selector) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setTitleColor(.white, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.76)
+        button.layer.cornerRadius = 18
+        button.layer.borderWidth = 0.8
+        button.layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
+        button.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        button.alpha = 0
+        button.isHidden = true
+        button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     private func configureIconButton(_ button: UIButton, systemName: String, pointSize: CGFloat, action: Selector) {
@@ -917,6 +955,7 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(false)
+        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
         lockOverlay.activateLockOverlay()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
@@ -941,6 +980,7 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(true)
+        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
         syncEngineUIState()
@@ -983,6 +1023,13 @@ final class VideoPlayerViewController: UIViewController {
         resetZoom(showToast: false)
 
         hasAppliedFolderTrackPrefs = false
+        currentChapters = []
+        detectedSkipSegments = []
+        autoSkippedChapterIndices.removeAll()
+        activeChapterSkipSegment = nil
+        hasUsedManualSkipOPForCurrentVideo = false
+        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
+        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
         autoLoadedExternalSubIds.removeAll()
         inFlightExternalSubIds.removeAll()
         externalSubTask?.cancel()
@@ -1167,10 +1214,15 @@ final class VideoPlayerViewController: UIViewController {
 
         case .timeChanged(let pos, let dur):
             currentPosition = pos
+            let previousDur = currentDuration
             if dur > 0 { currentDuration = dur }
+            if dur > 0 && abs(dur - previousDur) > 1.0 && !currentChapters.isEmpty {
+                detectedSkipSegments = ChapterSkipDetector.detect(chapters: currentChapters, totalDuration: currentDuration)
+            }
             scrubber.update(position: pos, duration: currentDuration)
             if !scrubber.isScrubbing && accumulatedSkipSeconds == 0 {
                 updateTimeLabel(position: pos, duration: currentDuration)
+                updateSkipPillsForCurrentPosition(allowAutoSkip: true)
             }
 
         case .pauseChanged(let paused):
@@ -1206,8 +1258,10 @@ final class VideoPlayerViewController: UIViewController {
         case .tracksChanged(let tracks):
             applyFolderTrackPreferencesIfNeeded(tracks: tracks)
 
-        case .chaptersChanged:
-            break
+        case .chaptersChanged(let chapters):
+            currentChapters = chapters
+            detectedSkipSegments = ChapterSkipDetector.detect(chapters: chapters, totalDuration: currentDuration)
+            updateSkipPillsForCurrentPosition(allowAutoSkip: false)
 
         case .ended:
             break
@@ -1306,6 +1360,7 @@ final class VideoPlayerViewController: UIViewController {
             let commitWork = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 let finalTarget = self.clampPosition(self.skipBasePosition + Double(self.accumulatedSkipSeconds))
+                self.markSkipSegmentAsManualIfInside(position: finalTarget)
                 self.engine?.seek(to: finalTarget, exact: true)
             }
             skipCommitWorkItem = commitWork
@@ -1810,6 +1865,161 @@ final class VideoPlayerViewController: UIViewController {
         externalSubTask?.cancel()
         manualSubTask?.cancel()
         playlistLoader?.cancel()
+    }
+
+    // MARK: - Auto-Skip OP/ED & Manual Skip Pill
+
+    private func markSkipSegmentAsManualIfInside(position: Double) {
+        if let seg = ChapterSkipDetector.activeSegment(at: position, in: detectedSkipSegments) {
+            autoSkippedChapterIndices.insert(seg.chapterIndex)
+        }
+    }
+
+    private func updateSkipPillsForCurrentPosition(allowAutoSkip: Bool) {
+        guard !hasShutDown, !isScreenLocked else {
+            activeChapterSkipSegment = nil
+            setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
+            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
+            return
+        }
+
+        // 1. Embedded OP/ED chapter handling
+        if let seg = ChapterSkipDetector.activeSegment(at: currentPosition, in: detectedSkipSegments) {
+            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
+
+            let shouldAutoSkip = allowAutoSkip
+                && AppPreferences.shared.autoSkipOpeningEnding
+                && !isPaused
+                && !isEngineLoading
+                && !scrubber.isScrubbing
+                && accumulatedSkipSeconds == 0
+                && !autoSkippedChapterIndices.contains(seg.chapterIndex)
+
+            if shouldAutoSkip {
+                switch seg.kind {
+                case .opening:
+                    autoSkippedChapterIndices.insert(seg.chapterIndex)
+                    activeChapterSkipSegment = nil
+                    setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
+                    performChapterSkipSeek(to: seg.endTime, toast: "Melewati Opening")
+                    return
+                case .ending:
+                    if seg.hasFollowingChapter {
+                        autoSkippedChapterIndices.insert(seg.chapterIndex)
+                        activeChapterSkipSegment = nil
+                        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
+                        performChapterSkipSeek(to: seg.endTime, toast: "Melewati Ending")
+                        return
+                    }
+                    // Opsi 1B: ED without post-credits chapter -> show floating Next Episode pill instead of auto-advancing.
+                }
+            }
+
+            activeChapterSkipSegment = seg
+            let pillTitle: String
+            switch seg.kind {
+            case .opening:
+                pillTitle = "Lewati Opening ⏭"
+            case .ending:
+                if !seg.hasFollowingChapter && playlistLoader?.nextVideo(after: currentVideo) != nil {
+                    pillTitle = "Episode Berikutnya ⏭"
+                } else {
+                    pillTitle = "Lewati Ending ⏭"
+                }
+            }
+            setSkipButton(chapterSkipPillButton, visible: true, title: pillTitle, animated: true)
+            return
+        }
+
+        // Not inside any OP/ED chapter
+        activeChapterSkipSegment = nil
+        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
+
+        // 2. Fallback manual Skip OP pill (only when file has no detected OP/ED chapters; lives inside hudContainer)
+        let showManual = detectedSkipSegments.isEmpty
+            && AppPreferences.shared.showManualSkipOPButton
+            && !hasUsedManualSkipOPForCurrentVideo
+            && !isEngineLoading
+            && currentDuration >= 300.0
+            && currentPosition < 240.0
+        if showManual {
+            let secs = AppPreferences.shared.manualSkipOPSeconds
+            setSkipButton(manualSkipOPButton, visible: true, title: "Skip OP (+\(secs)d) ⏭", animated: true)
+        } else {
+            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
+        }
+    }
+
+    private func performChapterSkipSeek(to targetTime: Double, toast: String) {
+        let safeMax = currentDuration > 2.0 ? (currentDuration - 0.5) : currentDuration
+        let clamped = safeMax > 0 ? max(0, min(safeMax, targetTime)) : max(0, targetTime)
+        scrubber.lockToTarget(clamped)
+        updateTimeLabel(position: clamped, duration: currentDuration)
+        engine?.seek(to: clamped, exact: true)
+        showToast(toast)
+    }
+
+    private func setSkipButton(_ button: UIButton, visible: Bool, title: String?, animated: Bool) {
+        if let title = title, button.title(for: .normal) != title {
+            UIView.performWithoutAnimation {
+                button.setTitle(title, for: .normal)
+                button.layoutIfNeeded()
+            }
+        }
+        if visible {
+            if !button.isHidden && button.alpha > 0.99 { return }
+            button.isHidden = false
+            if animated {
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
+                    button.alpha = 1.0
+                }
+            } else {
+                button.layer.removeAllAnimations()
+                button.alpha = 1.0
+            }
+        } else {
+            if button.isHidden { return }
+            if animated {
+                UIView.animate(
+                    withDuration: 0.16,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .curveEaseIn],
+                    animations: { button.alpha = 0.0 },
+                    completion: { _ in
+                        if button.alpha == 0.0 {
+                            button.isHidden = true
+                        }
+                    }
+                )
+            } else {
+                button.layer.removeAllAnimations()
+                button.alpha = 0.0
+                button.isHidden = true
+            }
+        }
+    }
+
+    @objc private func handleChapterSkipPillTapped() {
+        guard let seg = activeChapterSkipSegment else { return }
+        autoSkippedChapterIndices.insert(seg.chapterIndex)
+        activeChapterSkipSegment = nil
+        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
+
+        if seg.kind == .ending && !seg.hasFollowingChapter && playlistLoader?.nextVideo(after: currentVideo) != nil {
+            handleNextEpisodeTapped()
+            return
+        }
+        let toast = seg.kind == .opening ? "Melewati Opening" : "Melewati Ending"
+        performChapterSkipSeek(to: seg.endTime, toast: toast)
+    }
+
+    @objc private func handleManualSkipOPTapped() {
+        let secs = AppPreferences.shared.manualSkipOPSeconds
+        hasUsedManualSkipOPForCurrentVideo = true
+        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
+        let target = currentPosition + Double(secs)
+        performChapterSkipSeek(to: target, toast: "Melewati +\(secs)d")
+        scheduleHUDAutoHide()
     }
 
     // MARK: - Button Actions

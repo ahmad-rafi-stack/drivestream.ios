@@ -240,7 +240,31 @@ struct SettingsView: View {
         let activeAccId = accountStore.activeAccount?.accountId ?? ""
         let hiddenCount = hiddenFoldersStore.hiddenFolders(for: activeAccId).count
 
-        return Section(header: Text("Pemutar & Jelajah")) {
+        return Section(
+            header: Text("Pemutar & Jelajah"),
+            footer: Text("Auto-Skip membaca chapter OP/ED tertanam pada MKV/MP4. Jika file tanpa chapter, tombol manual Skip OP muncul bersama HUD di awal episode.")
+        ) {
+            Toggle("Auto-Skip Opening & Ending", isOn: $prefs.autoSkipOpeningEnding)
+                .font(.subheadline)
+
+            Toggle("Tombol Skip OP Manual (Tanpa Chapter)", isOn: $prefs.showManualSkipOPButton)
+                .font(.subheadline)
+
+            if prefs.showManualSkipOPButton {
+                HStack {
+                    Text("Durasi Skip OP Manual")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("Durasi Skip OP", selection: $prefs.manualSkipOPSeconds) {
+                        ForEach(AppPreferences.supportedManualSkipDurations, id: \.self) { sec in
+                            Text("\(sec) dtk").tag(sec)
+                        }
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+                    .frame(maxWidth: 190)
+                }
+            }
+
             Toggle("Gestur Geser Kecerahan & Volume", isOn: $prefs.enableBrightnessVolumeGestures)
                 .font(.subheadline)
 

@@ -8,6 +8,11 @@ final class AppPreferences: ObservableObject {
     private let brightnessVolKey = "prefs.enableBrightnessVolumeGestures"
     private let autoReopenJetsamKey = "prefs.autoReopenPlayerAfterJetsam"
     private let playerHUDKey = "prefs.showPlayerDiagnosticsHUD"
+    private let autoSkipOPEDKey = "prefs.autoSkipOpeningEnding"
+    private let showManualSkipOPKey = "prefs.showManualSkipOPButton"
+    private let manualSkipOPSecondsKey = "prefs.manualSkipOPSeconds"
+
+    static let supportedManualSkipDurations: [Int] = [80, 85, 90]
 
     @Published var enableBrightnessVolumeGestures: Bool {
         didSet { defaults.set(enableBrightnessVolumeGestures, forKey: brightnessVolKey) }
@@ -21,6 +26,25 @@ final class AppPreferences: ObservableObject {
         didSet { defaults.set(showPlayerDiagnosticsHUD, forKey: playerHUDKey) }
     }
 
+    @Published var autoSkipOpeningEnding: Bool {
+        didSet { defaults.set(autoSkipOpeningEnding, forKey: autoSkipOPEDKey) }
+    }
+
+    @Published var showManualSkipOPButton: Bool {
+        didSet { defaults.set(showManualSkipOPButton, forKey: showManualSkipOPKey) }
+    }
+
+    @Published var manualSkipOPSeconds: Int {
+        didSet {
+            let valid = Self.supportedManualSkipDurations.contains(manualSkipOPSeconds) ? manualSkipOPSeconds : 85
+            if manualSkipOPSeconds != valid {
+                manualSkipOPSeconds = valid
+                return
+            }
+            defaults.set(valid, forKey: manualSkipOPSecondsKey)
+        }
+    }
+
     private init() {
         if defaults.object(forKey: brightnessVolKey) == nil {
             self.enableBrightnessVolumeGestures = true
@@ -29,6 +53,14 @@ final class AppPreferences: ObservableObject {
         }
         self.autoReopenPlayerAfterJetsam = defaults.bool(forKey: autoReopenJetsamKey)
         self.showPlayerDiagnosticsHUD = defaults.bool(forKey: playerHUDKey)
+        self.autoSkipOpeningEnding = defaults.bool(forKey: autoSkipOPEDKey)
+        if defaults.object(forKey: showManualSkipOPKey) == nil {
+            self.showManualSkipOPButton = true
+        } else {
+            self.showManualSkipOPButton = defaults.bool(forKey: showManualSkipOPKey)
+        }
+        let savedSkipSec = defaults.integer(forKey: manualSkipOPSecondsKey)
+        self.manualSkipOPSeconds = Self.supportedManualSkipDurations.contains(savedSkipSec) ? savedSkipSec : 85
     }
 
     static func decodeDisplayName(_ name: String) -> String {
