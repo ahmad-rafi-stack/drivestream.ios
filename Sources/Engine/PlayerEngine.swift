@@ -113,6 +113,17 @@ struct MediaTrack: Identifiable, Equatable {
     }
 }
 
+struct MediaChapter: Identifiable, Equatable {
+    let id: Int
+    let title: String
+    let startTime: Double
+    let endTime: Double
+
+    var duration: Double {
+        return max(0, endTime - startTime)
+    }
+}
+
 enum EngineLifecycleState: String {
     case idle
     case loading
@@ -147,6 +158,7 @@ enum PlayerEvent {
     case timeChanged(position: Double, duration: Double)
     case pauseChanged(Bool)
     case tracksChanged([MediaTrack])
+    case chaptersChanged([MediaChapter])
     case telemetryUpdated(PlayerTelemetry)
     case statusMessage(String?)
     case ended(reason: String, errorMessage: String?)
@@ -167,6 +179,7 @@ protocol PlayerEngine: AnyObject {
     func setMuted(_ muted: Bool)
     func setVolume(_ percent: Double)
     func tracks() -> [MediaTrack]
+    func chapters() -> [MediaChapter]
     func select(_ track: MediaTrack?, kind: TrackKind)
     func addSubtitle(fileURL: URL)
     func setVideoEnabled(_ enabled: Bool)

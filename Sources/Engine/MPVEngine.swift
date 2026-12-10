@@ -66,6 +66,7 @@ final class MPVEngine: PlayerEngine {
     private var lastTelemetryEmitAt: Date = .distantPast
 
     private var currentTracks: [MediaTrack] = []
+    private var currentChapters: [MediaChapter] = []
     private var telemetry = PlayerTelemetry()
 
     private var recoveryWatchdogWorkItem: DispatchWorkItem?
@@ -216,6 +217,12 @@ final class MPVEngine: PlayerEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return currentTracks
+    }
+
+    func chapters() -> [MediaChapter] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentChapters
     }
 
     func select(_ track: MediaTrack?, kind: TrackKind) {
@@ -851,6 +858,7 @@ final class MPVEngine: PlayerEngine {
         mpv_observe_property(handle, 9, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 10, "vid", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 11, "track-list/count", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 12, "chapter-list/count", MPV_FORMAT_INT64)
 
         startEventLoopOnCommandQueue(handle: handle)
         DiagnosticLogger.shared.log(.info, category: "MPVEngine", "mpv_initialize succeeded (vo=\(renderer.rawValue))")
@@ -934,6 +942,7 @@ final class MPVEngine: PlayerEngine {
                 }
                 DiagnosticLogger.shared.log(.info, category: "MPVEngine", "MPV_EVENT_FILE_LOADED (gen=\(eventGen))")
                 self.refreshTrackListOnCommandQueue()
+                self.refreshChaptersOnCommandQueue()
                 self.emitEvent(.fileLoaded(generation: eventGen), forGeneration: eventGen)
             }
 
@@ -1139,6 +1148,7 @@ final class MPVEngine: PlayerEngine {
                 savedDuration = dur
                 emitEvent(.timeChanged(position: telemetry.position, duration: dur), forGeneration: generation)
                 emitTelemetry(force: true)
+                updateLastChapterEndTimeIfNeededOnCommandQueue(duration: dur)
             }
 
         case "pause":
@@ -1192,6 +1202,9 @@ final class MPVEngine: PlayerEngine {
 
         case "track-list/count":
             refreshTrackListOnCommandQueue()
+
+        case "chapter-list/count":
+            refreshChaptersOnCommandQueue()
 
         default:
             break
@@ -1256,6 +1269,7 @@ final class MPVEngine: PlayerEngine {
         let uriKey = item.mpvURLString
         stateLock.lock()
         currentTracks = []
+        currentChapters = []
         if let knownSize = item.expectedFileSize, knownSize > 0 {
             knownFileSizesByURI[uriKey] = knownSize
         } else {
@@ -1263,6 +1277,7 @@ final class MPVEngine: PlayerEngine {
         }
         stateLock.unlock()
         emitEvent(.tracksChanged([]), forGeneration: assignedGen)
+        emitEvent(.chaptersChanged([]), forGeneration: assignedGen)
 
         let isCurrentlyBackground = (lifecycleState == .background)
         if !isCurrentlyBackground {
@@ -1854,6 +1869,120 @@ final class MPVEngine: PlayerEngine {
         currentTracks = parsed
         stateLock.unlock()
         emitEvent(.tracksChanged(parsed), forGeneration: generation)
+    }
+
+    private func refreshChaptersOnCommandQueue() {
+        guard let handle = mpvHandle, !isShutDown else { return }
+
+        var node = mpv_node()
+        let status = mpv_get_property(handle, "chapter-list", MPV_FORMAT_NODE, &node)
+        guard status >= 0 else {
+            stateLock.lock()
+            let wasNonEmpty = !currentChapters.isEmpty
+            currentChapters = []
+            stateLock.unlock()
+            if wasNonEmpty {
+                emitEvent(.chaptersChanged([]), forGeneration: generation)
+            }
+            return
+        }
+        defer {
+            mpv_free_node_contents(&node)
+        }
+
+        guard node.format == MPV_FORMAT_NODE_ARRAY,
+              let arrayPtr = node.u.list,
+              arrayPtr.pointee.num > 0,
+              let elementsPtr = arrayPtr.pointee.values else {
+            stateLock.lock()
+            let wasNonEmpty = !currentChapters.isEmpty
+            currentChapters = []
+            stateLock.unlock()
+            if wasNonEmpty {
+                emitEvent(.chaptersChanged([]), forGeneration: generation)
+            }
+            return
+        }
+
+        let count = Int(arrayPtr.pointee.num)
+        var rawEntries: [(title: String, startTime: Double)] = []
+        rawEntries.reserveCapacity(count)
+
+        for idx in 0..<count {
+            let elem = elementsPtr[idx]
+            guard elem.format == MPV_FORMAT_NODE_MAP,
+                  let mapPtr = elem.u.list,
+                  let keysPtr = mapPtr.pointee.keys,
+                  let valsPtr = mapPtr.pointee.values else {
+                continue
+            }
+            var title = ""
+            var startTime: Double?
+            let kvCount = Int(mapPtr.pointee.num)
+            for j in 0..<kvCount {
+                guard let keyC = keysPtr[j] else { continue }
+                let key = String(cString: keyC)
+                let val = valsPtr[j]
+                if key == "title", val.format == MPV_FORMAT_STRING, let s = val.u.string {
+                    title = String(cString: s)
+                } else if key == "time", val.format == MPV_FORMAT_DOUBLE, val.u.double_.isFinite {
+                    startTime = max(0, val.u.double_)
+                }
+            }
+            if let start = startTime {
+                rawEntries.append((title: title, startTime: start))
+            }
+        }
+
+        let totalDur = savedDuration.isFinite && savedDuration > 0 ? savedDuration : 0
+        var parsed: [MediaChapter] = []
+        parsed.reserveCapacity(rawEntries.count)
+        for idx in 0..<rawEntries.count {
+            let entry = rawEntries[idx]
+            let endTime: Double
+            if idx + 1 < rawEntries.count {
+                endTime = max(entry.startTime, rawEntries[idx + 1].startTime)
+            } else {
+                endTime = max(entry.startTime, totalDur)
+            }
+            parsed.append(
+                MediaChapter(
+                    id: idx,
+                    title: entry.title,
+                    startTime: entry.startTime,
+                    endTime: endTime
+                )
+            )
+        }
+
+        stateLock.lock()
+        let unchanged = (currentChapters == parsed)
+        currentChapters = parsed
+        stateLock.unlock()
+
+        if !unchanged {
+            DiagnosticLogger.shared.log(.info, category: "MPVEngine", "Loaded \(parsed.count) chapter(s) (gen=\(generation))")
+            emitEvent(.chaptersChanged(parsed), forGeneration: generation)
+        }
+    }
+
+    private func updateLastChapterEndTimeIfNeededOnCommandQueue(duration: Double) {
+        guard duration.isFinite, duration > 0 else { return }
+        stateLock.lock()
+        guard let last = currentChapters.last, abs(last.endTime - duration) > 0.5 else {
+            stateLock.unlock()
+            return
+        }
+        var updated = currentChapters
+        updated[updated.count - 1] = MediaChapter(
+            id: last.id,
+            title: last.title,
+            startTime: last.startTime,
+            endTime: max(last.startTime, duration)
+        )
+        currentChapters = updated
+        stateLock.unlock()
+        emitEvent(.chaptersChanged(updated), forGeneration: generation)
     }
 
     private func runCommandAsync(_ handle: OpaquePointer, _ args: [String], replyUserdata: UInt64 = 0) {
