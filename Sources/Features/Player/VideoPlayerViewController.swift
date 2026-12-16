@@ -33,15 +33,6 @@ final class VideoPlayerViewController: UIViewController {
     private let brightnessEdgeBar = VerticalAdjustHUDView(kind: .brightness)
     private let volumeEdgeBar = VerticalAdjustHUDView(kind: .volume)
 
-    // Floating chapter skip pill (independent of HUD for real OP/ED chapters) & manual +85s pill (follows HUD)
-    private let chapterSkipPillButton = UIButton(type: .system)
-    private let manualSkipOPButton = UIButton(type: .system)
-    private var currentChapters: [MediaChapter] = []
-    private var detectedSkipSegments: [SkipSegment] = []
-    private var autoSkippedChapterIndices: Set<Int> = []
-    private var activeChapterSkipSegment: SkipSegment?
-    private var hasUsedManualSkipOPForCurrentVideo = false
-
     // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
     private var mpvFallbackVolume: Float = 1.0
@@ -71,18 +62,9 @@ final class VideoPlayerViewController: UIViewController {
     private let rightControlsStack = UIStackView()
     private let audioButton = UIButton(type: .system)
     private let subtitleButton = UIButton(type: .system)
-    private let recordButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
     private let fillButton = UIButton(type: .system)
     private let lockButton = UIButton(type: .system)
-
-    // 720p Clip Recording state (Opsi 2A: 100% clean full-screen clip, single tap to stop after 0.8s grace)
-    private let clipRecorder = ClipRecorderManager()
-    private var isRecordingClip = false
-    private var isStartingClipRecord = false
-    private var clipRecordingStartedAt: CFTimeInterval = 0
-    private var orientationModeBeforeRecording: OrientationMode?
-    private var canvasTapGesture: UITapGestureRecognizer!
 
     // Center controls
     private let centerPlayButton = UIButton(type: .system)
@@ -344,9 +326,6 @@ final class VideoPlayerViewController: UIViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        if isRecordingClip || isStartingClipRecord {
-            stopClipRecording(reason: "memoryWarning", saveResult: true)
-        }
         if posterImageView.isHidden || !isEngineLoading {
             posterImageView.image = nil
         }
@@ -508,7 +487,6 @@ final class VideoPlayerViewController: UIViewController {
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
         tap.delegate = self
-        canvasTapGesture = tap
         gestureSurface.addGestureRecognizer(tap)
 
         // 2. Right-side 40% long-press >= 0.35s for 2x speed hold (tight allowableMovement so vertical volume swipe never conflicts)
@@ -618,9 +596,6 @@ final class VideoPlayerViewController: UIViewController {
         view.addSubview(brightnessEdgeBar)
         view.addSubview(volumeEdgeBar)
 
-        configureSkipPillButton(chapterSkipPillButton, action: #selector(handleChapterSkipPillTapped))
-        view.addSubview(chapterSkipPillButton)
-
         NSLayoutConstraint.activate([
             speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
             speed2xPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -642,11 +617,7 @@ final class VideoPlayerViewController: UIViewController {
             brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
 
             volumeEdgeBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -22),
-            volumeEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-
-            chapterSkipPillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            chapterSkipPillButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -92),
-            chapterSkipPillButton.heightAnchor.constraint(equalToConstant: 36)
+            volumeEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         ])
     }
 
@@ -757,7 +728,6 @@ final class VideoPlayerViewController: UIViewController {
         // Distinct `headphones` icon for Audio Track so it never confuses with bottom bar's Mute icon
         configureIconButton(audioButton, systemName: "headphones", pointSize: 16, action: #selector(handleAudioTapped))
         configureIconButton(subtitleButton, systemName: "captions.bubble", pointSize: 16, action: #selector(handleSubtitleTapped))
-        configureIconButton(recordButton, systemName: "record.circle", pointSize: 16, action: #selector(handleRecordClipTapped))
         configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
         configureIconButton(lockButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockTapped))
 
@@ -774,7 +744,7 @@ final class VideoPlayerViewController: UIViewController {
         rightControlsStack.alignment = .center
         rightControlsStack.setContentHuggingPriority(.required, for: .horizontal)
         rightControlsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        [audioButton, subtitleButton, recordButton, speedButton, fillButton, lockButton].forEach {
+        [audioButton, subtitleButton, speedButton, fillButton, lockButton].forEach {
             $0.setContentHuggingPriority(.required, for: .horizontal)
             $0.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightControlsStack.addArrangedSubview($0)
@@ -887,7 +857,6 @@ final class VideoPlayerViewController: UIViewController {
         scrubber.onScrubEnded = { [weak self] finalTarget in
             guard let self = self else { return }
             self.setScrubTimePillVisible(false)
-            self.markSkipSegmentAsManualIfInside(position: finalTarget)
             self.engine?.endScrubbing(seekTo: finalTarget)
             self.scheduleHUDAutoHide()
         }
@@ -911,9 +880,6 @@ final class VideoPlayerViewController: UIViewController {
         scrubTimePill.alpha = 0
         scrubTimePill.isUserInteractionEnabled = false
         hudContainer.addSubview(scrubTimePill)
-
-        configureSkipPillButton(manualSkipOPButton, action: #selector(handleManualSkipOPTapped))
-        hudContainer.addSubview(manualSkipOPButton)
 
         timeLabel.text = "00:00 / 00:00"
         timeLabel.textColor = .white
@@ -958,29 +924,11 @@ final class VideoPlayerViewController: UIViewController {
             scrubTimePill.heightAnchor.constraint(equalToConstant: 26),
             scrubTimePillCenterXConstraint,
 
-            manualSkipOPButton.trailingAnchor.constraint(equalTo: hudContainer.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            manualSkipOPButton.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
-            manualSkipOPButton.heightAnchor.constraint(equalToConstant: 36),
-
             bottomStack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 10),
             bottomStack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -6),
             bottomStack.leadingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottomStack.trailingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.trailingAnchor, constant: -12)
         ])
-    }
-
-    private func configureSkipPillButton(_ button: UIButton, action: Selector) {
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.setTitleColor(.white, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
-        button.backgroundColor = UIColor.black.withAlphaComponent(0.76)
-        button.layer.cornerRadius = 18
-        button.layer.borderWidth = 0.8
-        button.layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
-        button.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
-        button.alpha = 0
-        button.isHidden = true
-        button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     private func configureIconButton(_ button: UIButton, systemName: String, pointSize: CGFloat, action: Selector) {
@@ -1026,7 +974,6 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(false)
-        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
         lockOverlay.activateLockOverlay()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
@@ -1051,7 +998,6 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(true)
-        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
         syncEngineUIState()
@@ -1073,9 +1019,6 @@ final class VideoPlayerViewController: UIViewController {
         initialDuration: Double = 0,
         preloadedPoster: UIImage? = nil
     ) {
-        if isRecordingClip || isStartingClipRecord {
-            stopClipRecording(reason: "episodeSwitch", saveResult: true)
-        }
         currentVideo = video
         titleLabel.text = AppPreferences.decodeDisplayName(video.name)
         isEngineLoading = true
@@ -1098,13 +1041,6 @@ final class VideoPlayerViewController: UIViewController {
         resetZoom(showToast: false)
 
         hasAppliedFolderTrackPrefs = false
-        currentChapters = []
-        detectedSkipSegments = []
-        autoSkippedChapterIndices.removeAll()
-        activeChapterSkipSegment = nil
-        hasUsedManualSkipOPForCurrentVideo = false
-        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
-        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
         autoLoadedExternalSubIds.removeAll()
         inFlightExternalSubIds.removeAll()
         externalSubTask?.cancel()
@@ -1226,8 +1162,6 @@ final class VideoPlayerViewController: UIViewController {
         lifecycleObservers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
-                // Do NOT stop clip recording on willResignActive because ReplayKit's system permission dialog
-                // ("Allow screen recording?") fires willResignActive while starting. Only stop on didEnterBackground.
                 self.scrubber.cancelActiveScrub()
                 self.setScrubTimePillVisible(false, animated: false)
                 self.cancelActiveHorizontalSeek()
@@ -1236,9 +1170,6 @@ final class VideoPlayerViewController: UIViewController {
             },
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
-                if self.isRecordingClip || self.isStartingClipRecord {
-                    self.stopClipRecording(reason: "didEnterBackground", saveResult: false)
-                }
                 self.syncEngineUIState()
                 self.engine?.handleDidEnterBackground()
             },
@@ -1249,14 +1180,12 @@ final class VideoPlayerViewController: UIViewController {
                 guard let self = self else { return }
                 self.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.didBecomeActive")
                 self.engine?.handleDidBecomeActive()
-                // Preserve lock & clean clip-recording state after returning from ReplayKit dialog or background
+                // Preserve lock & orientation state cleanly after returning from background
                 if self.isScreenLocked {
                     self.hudContainer.alpha = 0
                     self.hudContainer.isUserInteractionEnabled = false
                     self.gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = false }
                     self.lockOverlay.isHidden = false
-                } else if self.isRecordingClip || self.isStartingClipRecord {
-                    self.hideAllOverlaysForClipRecording()
                 }
             },
             nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] _ in
@@ -1300,15 +1229,10 @@ final class VideoPlayerViewController: UIViewController {
 
         case .timeChanged(let pos, let dur):
             currentPosition = pos
-            let previousDur = currentDuration
             if dur > 0 { currentDuration = dur }
-            if dur > 0 && abs(dur - previousDur) > 1.0 && !currentChapters.isEmpty {
-                detectedSkipSegments = ChapterSkipDetector.detect(chapters: currentChapters, totalDuration: currentDuration)
-            }
             scrubber.update(position: pos, duration: currentDuration)
             if !scrubber.isScrubbing && !isHorizontalSeeking && accumulatedSkipSeconds == 0 {
                 updateTimeLabel(position: pos, duration: currentDuration)
-                updateSkipPillsForCurrentPosition(allowAutoSkip: true)
             }
 
         case .pauseChanged(let paused):
@@ -1343,11 +1267,6 @@ final class VideoPlayerViewController: UIViewController {
 
         case .tracksChanged(let tracks):
             applyFolderTrackPreferencesIfNeeded(tracks: tracks)
-
-        case .chaptersChanged(let chapters):
-            currentChapters = chapters
-            detectedSkipSegments = ChapterSkipDetector.detect(chapters: chapters, totalDuration: currentDuration)
-            updateSkipPillsForCurrentPosition(allowAutoSkip: false)
 
         case .ended:
             break
@@ -1386,18 +1305,7 @@ final class VideoPlayerViewController: UIViewController {
     // MARK: - 60fps Canvas Gestures (No Haptics, Tight Double-Tap, Smooth Zoom Pan)
 
     @objc private func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
-        // Opsi 2A: Stop cleanly on single tap anywhere during clip recording after 0.8s start grace window
-        // (prevents lingering touch from ReplayKit permission dialog from aborting immediately).
-        if isRecordingClip {
-            guard CACurrentMediaTime() - clipRecordingStartedAt >= 0.8 else {
-                return
-            }
-            singleTapWorkItem?.cancel()
-            singleTapWorkItem = nil
-            stopClipRecording(reason: "tap", saveResult: true)
-            return
-        }
-        guard !isScreenLocked, !isStartingClipRecord else { return }
+        guard !isScreenLocked else { return }
 
         let location = gesture.location(in: gestureSurface)
         let width = max(1.0, gestureSurface.bounds.width)
@@ -1457,7 +1365,6 @@ final class VideoPlayerViewController: UIViewController {
             let commitWork = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 let finalTarget = self.clampPosition(self.skipBasePosition + Double(self.accumulatedSkipSeconds))
-                self.markSkipSegmentAsManualIfInside(position: finalTarget)
                 self.engine?.seek(to: finalTarget, exact: true)
             }
             skipCommitWorkItem = commitWork
@@ -1582,8 +1489,6 @@ final class VideoPlayerViewController: UIViewController {
         switch gesture.state {
         case .began:
             guard !isScreenLocked,
-                  !isRecordingClip,
-                  !isStartingClipRecord,
                   zoomScale <= 1.01,
                   !isHolding2x,
                   !isEngineLoading,
@@ -1650,7 +1555,6 @@ final class VideoPlayerViewController: UIViewController {
             setHorizontalSeekOverlayVisible(false, animated: true)
 
             if abs(horizontalSeekTargetPosition - horizontalSeekStartPosition) >= 0.5 {
-                markSkipSegmentAsManualIfInside(position: horizontalSeekTargetPosition)
                 scrubber.lockToTarget(horizontalSeekTargetPosition)
                 updateTimeLabel(position: horizontalSeekTargetPosition, duration: currentDuration)
                 engine?.endScrubbing(seekTo: horizontalSeekTargetPosition)
@@ -1945,7 +1849,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func setHUDVisible(_ visible: Bool) {
-        let effectiveVisible = (isScreenLocked || isRecordingClip || isStartingClipRecord) ? false : visible
+        let effectiveVisible = isScreenLocked ? false : visible
         hudVisible = effectiveVisible
         hudContainer.isUserInteractionEnabled = effectiveVisible
         UIView.animate(
@@ -2138,325 +2042,11 @@ final class VideoPlayerViewController: UIViewController {
         playlistLoader?.cancel()
     }
 
-    // MARK: - Auto-Skip OP/ED & Manual Skip Pill
-
-    private func markSkipSegmentAsManualIfInside(position: Double) {
-        if let seg = ChapterSkipDetector.activeSegment(at: position, in: detectedSkipSegments) {
-            autoSkippedChapterIndices.insert(seg.chapterIndex)
-        }
-    }
-
-    private func updateSkipPillsForCurrentPosition(allowAutoSkip: Bool) {
-        guard !hasShutDown, !isScreenLocked, !isRecordingClip, !isStartingClipRecord else {
-            activeChapterSkipSegment = nil
-            setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
-            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
-            return
-        }
-
-        // 1. Embedded OP/ED chapter handling
-        if let seg = ChapterSkipDetector.activeSegment(at: currentPosition, in: detectedSkipSegments) {
-            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
-
-            let shouldAutoSkip = allowAutoSkip
-                && AppPreferences.shared.autoSkipOpeningEnding
-                && !isPaused
-                && !isEngineLoading
-                && !scrubber.isScrubbing
-                && accumulatedSkipSeconds == 0
-                && !autoSkippedChapterIndices.contains(seg.chapterIndex)
-
-            if shouldAutoSkip {
-                switch seg.kind {
-                case .opening:
-                    autoSkippedChapterIndices.insert(seg.chapterIndex)
-                    activeChapterSkipSegment = nil
-                    setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
-                    performChapterSkipSeek(to: seg.endTime, toast: "Melewati Opening")
-                    return
-                case .ending:
-                    if seg.hasFollowingChapter {
-                        autoSkippedChapterIndices.insert(seg.chapterIndex)
-                        activeChapterSkipSegment = nil
-                        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
-                        performChapterSkipSeek(to: seg.endTime, toast: "Melewati Ending")
-                        return
-                    }
-                    // Opsi 1B: ED without post-credits chapter -> show floating Next Episode pill instead of auto-advancing.
-                }
-            }
-
-            activeChapterSkipSegment = seg
-            let pillTitle: String
-            switch seg.kind {
-            case .opening:
-                pillTitle = "Lewati Opening ⏭"
-            case .ending:
-                if !seg.hasFollowingChapter && playlistLoader?.nextVideo(after: currentVideo) != nil {
-                    pillTitle = "Episode Berikutnya ⏭"
-                } else {
-                    pillTitle = "Lewati Ending ⏭"
-                }
-            }
-            setSkipButton(chapterSkipPillButton, visible: true, title: pillTitle, animated: true)
-            return
-        }
-
-        // Not inside any OP/ED chapter
-        activeChapterSkipSegment = nil
-        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
-
-        // 2. Fallback manual Skip OP pill (only when file has no detected OP/ED chapters; lives inside hudContainer)
-        let openingWindowEnd = min(600.0, currentDuration * 0.45)
-        let showManual = detectedSkipSegments.isEmpty
-            && AppPreferences.shared.showManualSkipOPButton
-            && !hasUsedManualSkipOPForCurrentVideo
-            && !isEngineLoading
-            && currentDuration >= 300.0
-            && currentPosition < openingWindowEnd
-        if showManual {
-            let secs = AppPreferences.shared.manualSkipOPSeconds
-            setSkipButton(manualSkipOPButton, visible: true, title: "Skip OP (+\(secs)d) ⏭", animated: true)
-        } else {
-            setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
-        }
-    }
-
-    private func performChapterSkipSeek(to targetTime: Double, toast: String) {
-        let safeMax = currentDuration > 2.0 ? (currentDuration - 0.5) : currentDuration
-        let clamped = safeMax > 0 ? max(0, min(safeMax, targetTime)) : max(0, targetTime)
-        scrubber.lockToTarget(clamped)
-        updateTimeLabel(position: clamped, duration: currentDuration)
-        engine?.seek(to: clamped, exact: true)
-        showToast(toast)
-    }
-
-    private func setSkipButton(_ button: UIButton, visible: Bool, title: String?, animated: Bool) {
-        if let title = title, button.title(for: .normal) != title {
-            UIView.performWithoutAnimation {
-                button.setTitle(title, for: .normal)
-                button.layoutIfNeeded()
-            }
-        }
-        if visible {
-            if !button.isHidden && button.alpha > 0.99 { return }
-            button.isHidden = false
-            if animated {
-                UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
-                    button.alpha = 1.0
-                }
-            } else {
-                button.layer.removeAllAnimations()
-                button.alpha = 1.0
-            }
-        } else {
-            if button.isHidden { return }
-            if animated {
-                UIView.animate(
-                    withDuration: 0.16,
-                    delay: 0,
-                    options: [.beginFromCurrentState, .curveEaseIn],
-                    animations: { button.alpha = 0.0 },
-                    completion: { _ in
-                        if button.alpha == 0.0 {
-                            button.isHidden = true
-                        }
-                    }
-                )
-            } else {
-                button.layer.removeAllAnimations()
-                button.alpha = 0.0
-                button.isHidden = true
-            }
-        }
-    }
-
-    @objc private func handleChapterSkipPillTapped() {
-        guard let seg = activeChapterSkipSegment else { return }
-        autoSkippedChapterIndices.insert(seg.chapterIndex)
-        activeChapterSkipSegment = nil
-        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
-
-        if seg.kind == .ending && !seg.hasFollowingChapter && playlistLoader?.nextVideo(after: currentVideo) != nil {
-            handleNextEpisodeTapped()
-            return
-        }
-        let toast = seg.kind == .opening ? "Melewati Opening" : "Melewati Ending"
-        performChapterSkipSeek(to: seg.endTime, toast: toast)
-    }
-
-    @objc private func handleManualSkipOPTapped() {
-        let secs = AppPreferences.shared.manualSkipOPSeconds
-        hasUsedManualSkipOPForCurrentVideo = true
-        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: true)
-        let target = currentPosition + Double(secs)
-        performChapterSkipSeek(to: target, toast: "Melewati +\(secs)d")
-        scheduleHUDAutoHide()
-    }
-
-    // MARK: - 720p Short Clip Recording (ReplayKit + AVAssetWriter + Photos, Opsi 2A Clean Screen)
-
-    @objc private func handleRecordClipTapped() {
-        guard !hasShutDown else { return }
-        if isRecordingClip {
-            stopClipRecording(reason: "button", saveResult: true)
-            return
-        }
-        guard !isStartingClipRecord else { return }
-        guard !isEngineLoading else {
-            showToast("Tunggu video siap diputar")
-            return
-        }
-
-        isStartingClipRecord = true
-        cancelHUDAutoHide()
-        cancelActiveHorizontalSeek()
-
-        // Pin current orientation silently (without forcing UIDevice orientation swap) so AVAssetWriter dimensions stay locked
-        if !isScreenLocked {
-            orientationModeBeforeRecording = OrientationLockManager.shared.mode
-            OrientationLockManager.shared.pinCurrentOrientation(viewController: self, forceDeviceRotation: false)
-        }
-
-        // Opsi 2A: Hide ALL overlays cleanly BEFORE ReplayKit starts capturing frames
-        hideAllOverlaysForClipRecording()
-
-        clipRecorder.startRecording(
-            onStarted: { [weak self] in
-                guard let self = self else { return }
-                self.isStartingClipRecord = false
-                self.isRecordingClip = true
-                self.clipRecordingStartedAt = CACurrentMediaTime()
-                self.recordButton.tintColor = .systemRed
-                self.hideAllOverlaysForClipRecording()
-            },
-            onAutoMaxDurationReached: { [weak self] in
-                self?.stopClipRecording(reason: "maxDuration3m", saveResult: true)
-            },
-            onError: { [weak self] error in
-                guard let self = self else { return }
-                self.isStartingClipRecord = false
-                self.isRecordingClip = false
-                self.restoreUIAfterClipRecording(showHUD: true)
-                self.showToast(error.localizedDescription)
-            }
-        )
-    }
-
-    private func hideAllOverlaysForClipRecording() {
-        cancelHUDAutoHide()
-        hudVisible = false
-        hudContainer.isUserInteractionEnabled = false
-        hudContainer.layer.removeAllAnimations()
-        hudContainer.alpha = 0
-        toastHideWorkItem?.cancel()
-        toastLabel.layer.removeAllAnimations()
-        toastLabel.alpha = 0
-        speed2xPill.alpha = 0
-        setHorizontalSeekOverlayVisible(false, animated: false)
-        setScrubTimePillVisible(false, animated: false)
-        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
-        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
-        diagHUDContainer.isHidden = true
-        setNeedsUpdateOfHomeIndicatorAutoHidden()
-    }
-
-    private func stopClipRecording(reason: String, saveResult: Bool) {
-        guard isRecordingClip || isStartingClipRecord else { return }
-        isRecordingClip = false
-        isStartingClipRecord = false
-        clipRecordingStartedAt = 0
-        recordButton.tintColor = .white
-
-        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
-        if reason == "didEnterBackground" {
-            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "DriveStreamClipCancel") {
-                if bgTaskId != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskId)
-                    bgTaskId = .invalid
-                }
-            }
-        }
-
-        clipRecorder.stopRecording { [weak self] result in
-            defer {
-                if bgTaskId != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskId)
-                    bgTaskId = .invalid
-                }
-            }
-            guard let self = self else { return }
-            let shouldShowHUD = (reason == "tap" || reason == "button" || reason == "maxDuration3m") && !self.hasShutDown
-            self.restoreUIAfterClipRecording(showHUD: shouldShowHUD)
-
-            switch result {
-            case .success(let output):
-                guard saveResult else {
-                    try? FileManager.default.removeItem(at: output.url)
-                    return
-                }
-                let formattedDur = AppPreferences.formatClock(output.duration)
-                self.clipRecorder.saveClipToPhotos(fileURL: output.url) { [weak self] saveOutcome in
-                    guard let self = self else { return }
-                    switch saveOutcome {
-                    case .savedToPhotos:
-                        if !self.hasShutDown {
-                            let prefix = (reason == "maxDuration3m") ? "Batas 3 mnt • " : ""
-                            self.showToast("\(prefix)Klip tersimpan ke Foto (\(formattedDur))")
-                        }
-                    case .needsShareFallback(let fileURL, _):
-                        if !self.hasShutDown, self.presentedViewController == nil {
-                            self.presentClipShareFallback(fileURL: fileURL)
-                        } else {
-                            try? FileManager.default.removeItem(at: fileURL)
-                        }
-                    }
-                }
-            case .failure(let error):
-                if saveResult && !self.hasShutDown {
-                    self.showToast(error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func restoreUIAfterClipRecording(showHUD: Bool) {
-        recordButton.tintColor = .white
-        if AppPreferences.shared.showPlayerDiagnosticsHUD {
-            diagHUDContainer.isHidden = false
-        }
-        if let savedMode = orientationModeBeforeRecording {
-            orientationModeBeforeRecording = nil
-            if !isScreenLocked && !hasShutDown {
-                OrientationLockManager.shared.applyMode(savedMode, forceDeviceRotation: false, viewController: self)
-            }
-        }
-        if showHUD && !isScreenLocked && !hasShutDown {
-            setHUDVisible(true)
-        }
-        updateSkipPillsForCurrentPosition(allowAutoSkip: false)
-    }
-
-    private func presentClipShareFallback(fileURL: URL) {
-        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-        activityVC.completionWithItemsHandler = { _, _, _, _ in
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-        if let popover = activityVC.popoverPresentationController {
-            popover.sourceView = recordButton
-            popover.sourceRect = recordButton.bounds
-        }
-        present(activityVC, animated: true)
-    }
-
     // MARK: - Button Actions
 
     @objc private func handleCloseTapped() {
         guard !hasShutDown else { return }
         hasShutDown = true
-        if isRecordingClip || isStartingClipRecord {
-            stopClipRecording(reason: "close", saveResult: false)
-        }
         restoreScreenBrightnessIfAdjusted()
         resetRotationMaskImmediately()
         setScrubTimePillVisible(false, animated: false)
@@ -2666,9 +2256,7 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
                touchedView.isDescendant(of: topBar) ||
                touchedView.isDescendant(of: bottomBar) ||
                touchedView.isDescendant(of: centerPlayButton) ||
-               touchedView.isDescendant(of: statusStack) ||
-               touchedView.isDescendant(of: chapterSkipPillButton) ||
-               touchedView.isDescendant(of: manualSkipOPButton) {
+               touchedView.isDescendant(of: statusStack) {
                 return false
             }
         }
@@ -2686,9 +2274,6 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if isScreenLocked {
             return false
-        }
-        if isRecordingClip || isStartingClipRecord {
-            return gestureRecognizer === canvasTapGesture
         }
         if gestureRecognizer === longPressGesture {
             return !isHorizontalSeeking && zoomScale <= 1.05
