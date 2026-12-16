@@ -1973,12 +1973,13 @@ final class VideoPlayerViewController: UIViewController {
         setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: true)
 
         // 2. Fallback manual Skip OP pill (only when file has no detected OP/ED chapters; lives inside hudContainer)
+        let openingWindowEnd = min(600.0, currentDuration * 0.45)
         let showManual = detectedSkipSegments.isEmpty
             && AppPreferences.shared.showManualSkipOPButton
             && !hasUsedManualSkipOPForCurrentVideo
             && !isEngineLoading
             && currentDuration >= 300.0
-            && currentPosition < 240.0
+            && currentPosition < openingWindowEnd
         if showManual {
             let secs = AppPreferences.shared.manualSkipOPSeconds
             setSkipButton(manualSkipOPButton, visible: true, title: "Skip OP (+\(secs)d) ⏭", animated: true)

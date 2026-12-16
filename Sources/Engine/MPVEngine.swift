@@ -1925,8 +1925,12 @@ final class MPVEngine: PlayerEngine {
                 let val = valsPtr[j]
                 if key == "title", val.format == MPV_FORMAT_STRING, let s = val.u.string {
                     title = String(cString: s)
-                } else if key == "time", val.format == MPV_FORMAT_DOUBLE, val.u.double_.isFinite {
-                    startTime = max(0, val.u.double_)
+                } else if key == "time" {
+                    if val.format == MPV_FORMAT_DOUBLE, val.u.double_.isFinite {
+                        startTime = max(0, val.u.double_)
+                    } else if val.format == MPV_FORMAT_INT64 {
+                        startTime = max(0, Double(val.u.int64))
+                    }
                 }
             }
             if let start = startTime {
@@ -1961,7 +1965,18 @@ final class MPVEngine: PlayerEngine {
         stateLock.unlock()
 
         if !unchanged {
-            DiagnosticLogger.shared.log(.info, category: "MPVEngine", "Loaded \(parsed.count) chapter(s) (gen=\(generation))")
+            let preview = parsed.prefix(6).map { chap -> String in
+                let totalSec = max(0, Int(chap.startTime.rounded(.down)))
+                let stamp = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
+                let label = chap.title.isEmpty ? "(untitled)" : chap.title
+                return "\(stamp) \(label)"
+            }.joined(separator: ", ")
+            let suffix = parsed.count > 6 ? ", ... (+\(parsed.count - 6))" : ""
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "MPVEngine",
+                "Loaded \(parsed.count) chapter(s) (gen=\(generation)): [\(preview)\(suffix)]"
+            )
             emitEvent(.chaptersChanged(parsed), forGeneration: generation)
         }
     }
