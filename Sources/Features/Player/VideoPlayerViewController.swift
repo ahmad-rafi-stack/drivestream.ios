@@ -63,24 +63,28 @@ final class VideoPlayerViewController: UIViewController {
     private let audioButton = UIButton(type: .system)
     private let subtitleButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
-    private let fillButton = UIButton(type: .system)
-    private let lockButton = UIButton(type: .system)
+    private let rotateButton = UIButton(type: .system)
 
-    // Center controls
+    // Center controls & filter indicator
     private let centerPlayButton = UIButton(type: .system)
     private let statusStack = UIStackView()
     private let statusLabel = UILabel()
     private let retryButton = UIButton(type: .system)
+    private let activeFilterIndicatorButton = UIButton(type: .system)
 
-    // Bottom bar controls
+    // Bottom bar controls (VLC-inspired layout)
     private let scrubber = CustomScrubberControl()
     private let scrubTimePill = UILabel()
     private var scrubTimePillCenterXConstraint: NSLayoutConstraint!
-    private let timeLabel = UILabel()
+    private let elapsedTimeLabel = UILabel()
+    private let durationToggleButton = UIButton(type: .system)
+    private var showRemainingTime = false
+    private let lockButton = UIButton(type: .system)
     private let muteButton = UIButton(type: .system)
     private let prevButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
-    private let rotateButton = UIButton(type: .system)
+    private let fillButton = UIButton(type: .system)
+    private let moreOptionsButton = UIButton(type: .system)
 
     // Playback & Screen Lock state (persisted across background & Prev/Next episode switches)
     private var hudVisible = true
@@ -588,26 +592,39 @@ final class VideoPlayerViewController: UIViewController {
 
         horizontalSeekOverlay.translatesAutoresizingMaskIntoConstraints = false
         horizontalSeekOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.68)
-        horizontalSeekOverlay.layer.cornerRadius = 10
+        horizontalSeekOverlay.layer.cornerRadius = 9
         horizontalSeekOverlay.clipsToBounds = true
         horizontalSeekOverlay.alpha = 0
         horizontalSeekOverlay.isUserInteractionEnabled = false
         view.addSubview(horizontalSeekOverlay)
 
         horizontalSeekDeltaLabel.textColor = .white
-        horizontalSeekDeltaLabel.font = .monospacedDigitSystemFont(ofSize: 16.5, weight: .bold)
+        horizontalSeekDeltaLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .bold)
         horizontalSeekDeltaLabel.textAlignment = .center
 
         horizontalSeekTimeLabel.textColor = UIColor.white.withAlphaComponent(0.80)
-        horizontalSeekTimeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        horizontalSeekTimeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         horizontalSeekTimeLabel.textAlignment = .center
 
         let horizontalSeekStack = UIStackView(arrangedSubviews: [horizontalSeekDeltaLabel, horizontalSeekTimeLabel])
         horizontalSeekStack.translatesAutoresizingMaskIntoConstraints = false
         horizontalSeekStack.axis = .vertical
         horizontalSeekStack.alignment = .center
-        horizontalSeekStack.spacing = 2
+        horizontalSeekStack.spacing = 1.5
         horizontalSeekOverlay.addSubview(horizontalSeekStack)
+
+        activeFilterIndicatorButton.translatesAutoresizingMaskIntoConstraints = false
+        activeFilterIndicatorButton.setImage(
+            UIImage(
+                systemName: "circle.lefthalf.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            ),
+            for: .normal
+        )
+        activeFilterIndicatorButton.tintColor = UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+        activeFilterIndicatorButton.isHidden = true
+        activeFilterIndicatorButton.addTarget(self, action: #selector(handleActiveFilterIndicatorTapped), for: .touchUpInside)
+        view.addSubview(activeFilterIndicatorButton)
 
         brightnessEdgeBar.translatesAutoresizingMaskIntoConstraints = false
         volumeEdgeBar.translatesAutoresizingMaskIntoConstraints = false
@@ -627,13 +644,17 @@ final class VideoPlayerViewController: UIViewController {
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
 
+            horizontalSeekOverlay.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 62),
             horizontalSeekOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            horizontalSeekOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            horizontalSeekOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
-            horizontalSeekStack.topAnchor.constraint(equalTo: horizontalSeekOverlay.topAnchor, constant: 8),
-            horizontalSeekStack.bottomAnchor.constraint(equalTo: horizontalSeekOverlay.bottomAnchor, constant: -8),
-            horizontalSeekStack.leadingAnchor.constraint(equalTo: horizontalSeekOverlay.leadingAnchor, constant: 14),
-            horizontalSeekStack.trailingAnchor.constraint(equalTo: horizontalSeekOverlay.trailingAnchor, constant: -14),
+            horizontalSeekStack.topAnchor.constraint(equalTo: horizontalSeekOverlay.topAnchor, constant: 6),
+            horizontalSeekStack.bottomAnchor.constraint(equalTo: horizontalSeekOverlay.bottomAnchor, constant: -6),
+            horizontalSeekStack.leadingAnchor.constraint(equalTo: horizontalSeekOverlay.leadingAnchor, constant: 11),
+            horizontalSeekStack.trailingAnchor.constraint(equalTo: horizontalSeekOverlay.trailingAnchor, constant: -11),
+
+            activeFilterIndicatorButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 54),
+            activeFilterIndicatorButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            activeFilterIndicatorButton.widthAnchor.constraint(equalToConstant: 28),
+            activeFilterIndicatorButton.heightAnchor.constraint(equalToConstant: 28),
 
             brightnessEdgeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 22),
             brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -747,11 +768,10 @@ final class VideoPlayerViewController: UIViewController {
         titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // Distinct `headphones` icon for Audio Track so it never confuses with bottom bar's Mute icon
+        // Top bar right: Audio, Subtitle, Speed, Rotate (VLC-style layout)
         configureIconButton(audioButton, systemName: "headphones", pointSize: 16, action: #selector(handleAudioTapped))
         configureIconButton(subtitleButton, systemName: "captions.bubble", pointSize: 16, action: #selector(handleSubtitleTapped))
-        configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
-        configureIconButton(lockButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockTapped))
+        configureIconButton(rotateButton, systemName: "rotate.right", pointSize: 16, action: #selector(handleRotateTapped))
 
         speedButton.setTitle("1x", for: .normal)
         speedButton.setTitleColor(.white, for: .normal)
@@ -762,11 +782,11 @@ final class VideoPlayerViewController: UIViewController {
         // Tightly grouped trailing controls so there is never an awkward gap in Landscape or Portrait
         rightControlsStack.translatesAutoresizingMaskIntoConstraints = false
         rightControlsStack.axis = .horizontal
-        rightControlsStack.spacing = 1
+        rightControlsStack.spacing = 2
         rightControlsStack.alignment = .center
         rightControlsStack.setContentHuggingPriority(.required, for: .horizontal)
         rightControlsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        [audioButton, subtitleButton, speedButton, fillButton, lockButton].forEach {
+        [audioButton, subtitleButton, speedButton, rotateButton].forEach {
             $0.setContentHuggingPriority(.required, for: .horizontal)
             $0.setContentCompressionResistancePriority(.required, for: .horizontal)
             rightControlsStack.addArrangedSubview($0)
@@ -903,28 +923,69 @@ final class VideoPlayerViewController: UIViewController {
         scrubTimePill.isUserInteractionEnabled = false
         hudContainer.addSubview(scrubTimePill)
 
-        timeLabel.text = "00:00 / 00:00"
-        timeLabel.textColor = .white
-        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        elapsedTimeLabel.text = "00:00"
+        elapsedTimeLabel.textColor = UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+        elapsedTimeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        elapsedTimeLabel.setContentHuggingPriority(.required, for: .horizontal)
 
+        durationToggleButton.setTitle("00:00", for: .normal)
+        durationToggleButton.setTitleColor(.white, for: .normal)
+        durationToggleButton.titleLabel?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        durationToggleButton.contentEdgeInsets = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 0)
+        durationToggleButton.setContentHuggingPriority(.required, for: .horizontal)
+        durationToggleButton.addTarget(self, action: #selector(handleDurationToggleTapped), for: .touchUpInside)
+
+        let timeRow = UIStackView(arrangedSubviews: [elapsedTimeLabel, UIView(), durationToggleButton])
+        timeRow.axis = .horizontal
+        timeRow.alignment = .center
+
+        configureIconButton(lockButton, systemName: "lock.open", pointSize: 16, action: #selector(handleLockTapped))
         configureIconButton(muteButton, systemName: "speaker.wave.2.fill", pointSize: 16, action: #selector(handleMuteTapped))
         configureIconButton(prevButton, systemName: "backward.end.fill", pointSize: 16, action: #selector(handlePrevEpisodeTapped))
         configureIconButton(nextButton, systemName: "forward.end.fill", pointSize: 16, action: #selector(handleNextEpisodeTapped))
-        configureIconButton(rotateButton, systemName: "rotate.right", pointSize: 16, action: #selector(handleRotateTapped))
+        configureIconButton(fillButton, systemName: "arrow.up.left.and.arrow.down.right", pointSize: 15, action: #selector(handleFillToggleTapped))
+        configureIconButton(moreOptionsButton, systemName: "ellipsis", pointSize: 16, action: #selector(handleMoreOptionsTapped))
 
-        let bottomControlsRow = UIStackView(arrangedSubviews: [
-            timeLabel,
-            UIView(),
-            muteButton,
-            prevButton,
-            nextButton,
-            rotateButton
+        let leftBottomStack = UIStackView(arrangedSubviews: [lockButton, muteButton])
+        leftBottomStack.translatesAutoresizingMaskIntoConstraints = false
+        leftBottomStack.axis = .horizontal
+        leftBottomStack.spacing = 4
+        leftBottomStack.alignment = .center
+
+        let centerBottomStack = UIStackView(arrangedSubviews: [prevButton, nextButton])
+        centerBottomStack.translatesAutoresizingMaskIntoConstraints = false
+        centerBottomStack.axis = .horizontal
+        centerBottomStack.spacing = 18
+        centerBottomStack.alignment = .center
+
+        let rightBottomStack = UIStackView(arrangedSubviews: [fillButton, moreOptionsButton])
+        rightBottomStack.translatesAutoresizingMaskIntoConstraints = false
+        rightBottomStack.axis = .horizontal
+        rightBottomStack.spacing = 4
+        rightBottomStack.alignment = .center
+
+        let bottomControlsContainer = UIView()
+        bottomControlsContainer.translatesAutoresizingMaskIntoConstraints = false
+        bottomControlsContainer.addSubview(leftBottomStack)
+        bottomControlsContainer.addSubview(centerBottomStack)
+        bottomControlsContainer.addSubview(rightBottomStack)
+
+        NSLayoutConstraint.activate([
+            leftBottomStack.leadingAnchor.constraint(equalTo: bottomControlsContainer.leadingAnchor),
+            leftBottomStack.topAnchor.constraint(equalTo: bottomControlsContainer.topAnchor),
+            leftBottomStack.bottomAnchor.constraint(equalTo: bottomControlsContainer.bottomAnchor),
+
+            centerBottomStack.centerXAnchor.constraint(equalTo: bottomControlsContainer.centerXAnchor),
+            centerBottomStack.centerYAnchor.constraint(equalTo: bottomControlsContainer.centerYAnchor),
+            centerBottomStack.leadingAnchor.constraint(greaterThanOrEqualTo: leftBottomStack.trailingAnchor, constant: 8),
+
+            rightBottomStack.trailingAnchor.constraint(equalTo: bottomControlsContainer.trailingAnchor),
+            rightBottomStack.topAnchor.constraint(equalTo: bottomControlsContainer.topAnchor),
+            rightBottomStack.bottomAnchor.constraint(equalTo: bottomControlsContainer.bottomAnchor),
+            rightBottomStack.leadingAnchor.constraint(greaterThanOrEqualTo: centerBottomStack.trailingAnchor, constant: 8)
         ])
-        bottomControlsRow.axis = .horizontal
-        bottomControlsRow.spacing = 6
-        bottomControlsRow.alignment = .center
 
-        let bottomStack = UIStackView(arrangedSubviews: [scrubber, bottomControlsRow])
+        let bottomStack = UIStackView(arrangedSubviews: [timeRow, scrubber, bottomControlsContainer])
         bottomStack.translatesAutoresizingMaskIntoConstraints = false
         bottomStack.axis = .vertical
         bottomStack.spacing = 0
@@ -940,9 +1001,9 @@ final class VideoPlayerViewController: UIViewController {
             bottomBar.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor),
 
-            scrubber.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            scrubber.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
 
-            scrubTimePill.bottomAnchor.constraint(equalTo: scrubber.topAnchor, constant: -8),
+            scrubTimePill.bottomAnchor.constraint(equalTo: timeRow.topAnchor, constant: -6),
             scrubTimePill.heightAnchor.constraint(equalToConstant: 26),
             scrubTimePillCenterXConstraint,
 
@@ -1967,7 +2028,34 @@ final class VideoPlayerViewController: UIViewController {
     private func updateTimeLabel(position: Double, duration: Double) {
         let safeDur = max(0, duration)
         let safePos = max(0, safeDur > 0 ? min(position, safeDur) : position)
-        timeLabel.text = "\(AppPreferences.formatClock(safePos)) / \(AppPreferences.formatClock(safeDur))"
+        elapsedTimeLabel.text = AppPreferences.formatClock(safePos)
+        let rightText: String
+        if showRemainingTime && safeDur > 0 {
+            let remaining = max(0, safeDur - safePos)
+            rightText = "-\(AppPreferences.formatClock(remaining))"
+        } else {
+            rightText = AppPreferences.formatClock(safeDur)
+        }
+        if durationToggleButton.title(for: .normal) != rightText {
+            UIView.performWithoutAnimation {
+                durationToggleButton.setTitle(rightText, for: .normal)
+                durationToggleButton.layoutIfNeeded()
+            }
+        }
+    }
+
+    @objc private func handleDurationToggleTapped() {
+        showRemainingTime.toggle()
+        updateTimeLabel(position: currentPosition, duration: currentDuration)
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleMoreOptionsTapped() {
+        scheduleHUDAutoHide()
+    }
+
+    @objc private func handleActiveFilterIndicatorTapped() {
+        scheduleHUDAutoHide()
     }
 
     private func clampPosition(_ value: Double) -> Double {
