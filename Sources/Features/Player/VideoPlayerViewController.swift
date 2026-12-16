@@ -25,6 +25,9 @@ final class VideoPlayerViewController: UIViewController {
     private let gestureSurface = UIView()
     private let leftRippleView = SeekRippleOverlayView()
     private let rightRippleView = SeekRippleOverlayView()
+    private let horizontalSeekOverlay = UIView()
+    private let horizontalSeekDeltaLabel = UILabel()
+    private let horizontalSeekTimeLabel = UILabel()
     private let speed2xPill = UILabel()
     private let toastLabel = UILabel()
     private let brightnessEdgeBar = VerticalAdjustHUDView(kind: .brightness)
@@ -134,6 +137,16 @@ final class VideoPlayerViewController: UIViewController {
     private var initialScreenBrightness: CGFloat?
     private var verticalAdjustPanGesture: UIPanGestureRecognizer!
     private var zoomPanGesture: UIPanGestureRecognizer!
+    private var horizontalSeekPanGesture: UIPanGestureRecognizer!
+    private var longPressGesture: UILongPressGestureRecognizer!
+    private var pinchGesture: UIPinchGestureRecognizer!
+
+    // Center horizontal swipe seek state (VLC-style delta + target time without opening bottom HUD)
+    private var isHorizontalSeeking = false
+    private var horizontalSeekStartPosition: Double = 0
+    private var horizontalSeekTargetPosition: Double = 0
+    private var lastHorizontalPreviewSentAt: CFTimeInterval = 0
+    private var horizontalSeekPreviewWorkItem: DispatchWorkItem?
 
     // Per-folder track preferences state
     private var hasAppliedFolderTrackPrefs = false
@@ -503,11 +516,13 @@ final class VideoPlayerViewController: UIViewController {
         longPress.minimumPressDuration = 0.35
         longPress.allowableMovement = 12
         longPress.delegate = self
+        longPressGesture = longPress
         gestureSurface.addGestureRecognizer(longPress)
 
         // 3. Pinch-to-zoom (1x - 4x)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.delegate = self
+        pinchGesture = pinch
         gestureSurface.addGestureRecognizer(pinch)
 
         // 4. Pan while zoomed (> 1.01x) — supports 1 or 2 fingers seamlessly with incremental delta
@@ -525,6 +540,14 @@ final class VideoPlayerViewController: UIViewController {
         verticalPan.delegate = self
         verticalAdjustPanGesture = verticalPan
         gestureSurface.addGestureRecognizer(verticalPan)
+
+        // 6. Center horizontal swipe seek (VLC-style delta + target time without opening bottom HUD)
+        let horizontalPan = UIPanGestureRecognizer(target: self, action: #selector(handleHorizontalSeekPan(_:)))
+        horizontalPan.minimumNumberOfTouches = 1
+        horizontalPan.maximumNumberOfTouches = 1
+        horizontalPan.delegate = self
+        horizontalSeekPanGesture = horizontalPan
+        gestureSurface.addGestureRecognizer(horizontalPan)
     }
 
     private func setupFeedbackOverlays() {
@@ -567,6 +590,29 @@ final class VideoPlayerViewController: UIViewController {
         toastLabel.isUserInteractionEnabled = false
         view.addSubview(toastLabel)
 
+        horizontalSeekOverlay.translatesAutoresizingMaskIntoConstraints = false
+        horizontalSeekOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        horizontalSeekOverlay.layer.cornerRadius = 14
+        horizontalSeekOverlay.clipsToBounds = true
+        horizontalSeekOverlay.alpha = 0
+        horizontalSeekOverlay.isUserInteractionEnabled = false
+        view.addSubview(horizontalSeekOverlay)
+
+        horizontalSeekDeltaLabel.textColor = .white
+        horizontalSeekDeltaLabel.font = .monospacedDigitSystemFont(ofSize: 22, weight: .bold)
+        horizontalSeekDeltaLabel.textAlignment = .center
+
+        horizontalSeekTimeLabel.textColor = UIColor.white.withAlphaComponent(0.82)
+        horizontalSeekTimeLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        horizontalSeekTimeLabel.textAlignment = .center
+
+        let horizontalSeekStack = UIStackView(arrangedSubviews: [horizontalSeekDeltaLabel, horizontalSeekTimeLabel])
+        horizontalSeekStack.translatesAutoresizingMaskIntoConstraints = false
+        horizontalSeekStack.axis = .vertical
+        horizontalSeekStack.alignment = .center
+        horizontalSeekStack.spacing = 3
+        horizontalSeekOverlay.addSubview(horizontalSeekStack)
+
         brightnessEdgeBar.translatesAutoresizingMaskIntoConstraints = false
         volumeEdgeBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(brightnessEdgeBar)
@@ -583,6 +629,14 @@ final class VideoPlayerViewController: UIViewController {
             toastLabel.topAnchor.constraint(equalTo: speed2xPill.bottomAnchor, constant: 10),
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+            horizontalSeekOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            horizontalSeekOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            horizontalSeekOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 148),
+            horizontalSeekStack.topAnchor.constraint(equalTo: horizontalSeekOverlay.topAnchor, constant: 10),
+            horizontalSeekStack.bottomAnchor.constraint(equalTo: horizontalSeekOverlay.bottomAnchor, constant: -10),
+            horizontalSeekStack.leadingAnchor.constraint(equalTo: horizontalSeekOverlay.leadingAnchor, constant: 18),
+            horizontalSeekStack.trailingAnchor.constraint(equalTo: horizontalSeekOverlay.trailingAnchor, constant: -18),
 
             brightnessEdgeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 22),
             brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -943,9 +997,10 @@ final class VideoPlayerViewController: UIViewController {
         guard !isScreenLocked else { return }
         isScreenLocked = true
 
-        // Cancel any active scrubber drag cleanly so mpv never stays paused under screen lock
+        // Cancel any active scrubber drag or horizontal swipe seek cleanly so mpv never stays paused under lock
         scrubber.cancelActiveScrub()
         setScrubTimePillVisible(false, animated: false)
+        cancelActiveHorizontalSeek()
 
         // End any active 2x hold cleanly
         if isHolding2x {
@@ -1032,6 +1087,7 @@ final class VideoPlayerViewController: UIViewController {
 
         let resolvedDuration = resolveInitialDuration(for: video, preferredDuration: initialDuration)
         setScrubTimePillVisible(false, animated: false)
+        cancelActiveHorizontalSeek()
         scrubber.reset()
         currentPosition = startAt
         currentDuration = resolvedDuration
@@ -1174,6 +1230,7 @@ final class VideoPlayerViewController: UIViewController {
                 // ("Allow screen recording?") fires willResignActive while starting. Only stop on didEnterBackground.
                 self.scrubber.cancelActiveScrub()
                 self.setScrubTimePillVisible(false, animated: false)
+                self.cancelActiveHorizontalSeek()
                 self.syncEngineUIState()
                 self.engine?.handleWillResignActive()
             },
@@ -1249,7 +1306,7 @@ final class VideoPlayerViewController: UIViewController {
                 detectedSkipSegments = ChapterSkipDetector.detect(chapters: currentChapters, totalDuration: currentDuration)
             }
             scrubber.update(position: pos, duration: currentDuration)
-            if !scrubber.isScrubbing && accumulatedSkipSeconds == 0 {
+            if !scrubber.isScrubbing && !isHorizontalSeeking && accumulatedSkipSeconds == 0 {
                 updateTimeLabel(position: pos, duration: currentDuration)
                 updateSkipPillsForCurrentPosition(allowAutoSkip: true)
             }
@@ -1432,6 +1489,7 @@ final class VideoPlayerViewController: UIViewController {
         guard !isScreenLocked else { return }
         switch gesture.state {
         case .began:
+            guard !isHorizontalSeeking else { return }
             isHolding2x = true
             speedBefore2xHold = playbackSpeed
             engine?.setSpeed(2.0)
@@ -1518,6 +1576,124 @@ final class VideoPlayerViewController: UIViewController {
         default:
             break
         }
+    }
+
+    @objc private func handleHorizontalSeekPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            guard !isScreenLocked,
+                  !isRecordingClip,
+                  !isStartingClipRecord,
+                  zoomScale <= 1.01,
+                  !isHolding2x,
+                  !isEngineLoading,
+                  !scrubber.isScrubbing,
+                  activeVerticalAdjust == nil,
+                  currentDuration > 0 else {
+                return
+            }
+
+            singleTapWorkItem?.cancel()
+            singleTapWorkItem = nil
+            skipWindowWorkItem?.cancel()
+            skipCommitWorkItem?.cancel()
+            accumulatedSkipSeconds = 0
+
+            isHorizontalSeeking = true
+            horizontalSeekStartPosition = currentPosition
+            horizontalSeekTargetPosition = currentPosition
+            lastHorizontalPreviewSentAt = 0
+            engine?.beginScrubbing()
+
+            horizontalSeekDeltaLabel.text = AppPreferences.formatSignedSeekDelta(0)
+            horizontalSeekTimeLabel.text = "\(AppPreferences.formatClock(currentPosition)) / \(AppPreferences.formatClock(currentDuration))"
+            setHorizontalSeekOverlayVisible(true, animated: true)
+
+        case .changed:
+            guard isHorizontalSeeking, currentDuration > 0 else { return }
+            let width = max(300.0, Double(gestureSurface.bounds.width))
+            let fullSpanSeconds = min(currentDuration, min(max(90.0, currentDuration * 0.15), 180.0))
+            let rawDelta = (Double(gesture.translation(in: gestureSurface).x) / width) * fullSpanSeconds
+
+            let safeMax = currentDuration > 2.0 ? (currentDuration - 0.5) : currentDuration
+            let target = max(0.0, min(safeMax, (horizontalSeekStartPosition + rawDelta).rounded()))
+            horizontalSeekTargetPosition = target
+
+            let actualDelta = target - horizontalSeekStartPosition
+            horizontalSeekDeltaLabel.text = AppPreferences.formatSignedSeekDelta(actualDelta)
+            horizontalSeekTimeLabel.text = "\(AppPreferences.formatClock(target)) / \(AppPreferences.formatClock(currentDuration))"
+
+            let now = CACurrentMediaTime()
+            let elapsedSinceLast = now - lastHorizontalPreviewSentAt
+            horizontalSeekPreviewWorkItem?.cancel()
+            horizontalSeekPreviewWorkItem = nil
+
+            if elapsedSinceLast >= 0.35 {
+                lastHorizontalPreviewSentAt = now
+                engine?.previewScrub(to: target)
+            } else {
+                let remaining = 0.35 - elapsedSinceLast
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.isHorizontalSeeking else { return }
+                    self.lastHorizontalPreviewSentAt = CACurrentMediaTime()
+                    self.engine?.previewScrub(to: self.horizontalSeekTargetPosition)
+                }
+                horizontalSeekPreviewWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+            }
+
+        case .ended:
+            guard isHorizontalSeeking else { return }
+            horizontalSeekPreviewWorkItem?.cancel()
+            horizontalSeekPreviewWorkItem = nil
+            isHorizontalSeeking = false
+            setHorizontalSeekOverlayVisible(false, animated: true)
+
+            if abs(horizontalSeekTargetPosition - horizontalSeekStartPosition) >= 0.5 {
+                markSkipSegmentAsManualIfInside(position: horizontalSeekTargetPosition)
+                scrubber.lockToTarget(horizontalSeekTargetPosition)
+                updateTimeLabel(position: horizontalSeekTargetPosition, duration: currentDuration)
+                engine?.endScrubbing(seekTo: horizontalSeekTargetPosition)
+            } else if lastHorizontalPreviewSentAt > 0 {
+                scrubber.lockToTarget(horizontalSeekStartPosition)
+                engine?.endScrubbing(seekTo: horizontalSeekStartPosition)
+            } else {
+                engine?.cancelScrubbing()
+            }
+
+        case .cancelled, .failed:
+            cancelActiveHorizontalSeek()
+
+        default:
+            break
+        }
+    }
+
+    private func setHorizontalSeekOverlayVisible(_ visible: Bool, animated: Bool) {
+        let apply = {
+            self.horizontalSeekOverlay.alpha = visible ? 1.0 : 0.0
+        }
+        if animated {
+            UIView.animate(
+                withDuration: visible ? 0.12 : 0.18,
+                delay: 0,
+                options: [.beginFromCurrentState, visible ? .curveEaseOut : .curveEaseIn],
+                animations: apply
+            )
+        } else {
+            horizontalSeekOverlay.layer.removeAllAnimations()
+            apply()
+        }
+    }
+
+    private func cancelActiveHorizontalSeek() {
+        horizontalSeekPreviewWorkItem?.cancel()
+        horizontalSeekPreviewWorkItem = nil
+        if isHorizontalSeeking {
+            isHorizontalSeeking = false
+            engine?.cancelScrubbing()
+        }
+        setHorizontalSeekOverlayVisible(false, animated: false)
     }
 
     @objc private func handleVerticalAdjustPan(_ gesture: UIPanGestureRecognizer) {
@@ -1956,6 +2132,7 @@ final class VideoPlayerViewController: UIViewController {
         posterFallbackTask = nil
         rotationMaskTimeoutWorkItem?.cancel()
         rotationMaskTimeoutWorkItem = nil
+        cancelActiveHorizontalSeek()
         externalSubTask?.cancel()
         manualSubTask?.cancel()
         playlistLoader?.cancel()
@@ -2133,6 +2310,7 @@ final class VideoPlayerViewController: UIViewController {
 
         isStartingClipRecord = true
         cancelHUDAutoHide()
+        cancelActiveHorizontalSeek()
 
         // Pin current orientation silently (without forcing UIDevice orientation swap) so AVAssetWriter dimensions stay locked
         if !isScreenLocked {
@@ -2175,6 +2353,7 @@ final class VideoPlayerViewController: UIViewController {
         toastLabel.layer.removeAllAnimations()
         toastLabel.alpha = 0
         speed2xPill.alpha = 0
+        setHorizontalSeekOverlayVisible(false, animated: false)
         setScrubTimePillVisible(false, animated: false)
         setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
         setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
@@ -2487,14 +2666,16 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
                touchedView.isDescendant(of: topBar) ||
                touchedView.isDescendant(of: bottomBar) ||
                touchedView.isDescendant(of: centerPlayButton) ||
-               touchedView.isDescendant(of: statusStack) {
+               touchedView.isDescendant(of: statusStack) ||
+               touchedView.isDescendant(of: chapterSkipPillButton) ||
+               touchedView.isDescendant(of: manualSkipOPButton) {
                 return false
             }
         }
 
         // Restrict 2x long-press strictly to right 40% and disable when zoomed so panning never conflicts
-        if gestureRecognizer is UILongPressGestureRecognizer {
-            guard zoomScale <= 1.05 else { return false }
+        if gestureRecognizer === longPressGesture || gestureRecognizer is UILongPressGestureRecognizer {
+            guard zoomScale <= 1.05, !isHorizontalSeeking else { return false }
             let x = touch.location(in: gestureSurface).x
             return x >= gestureSurface.bounds.width * 0.60
         }
@@ -2509,11 +2690,14 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
         if isRecordingClip || isStartingClipRecord {
             return gestureRecognizer === canvasTapGesture
         }
+        if gestureRecognizer === longPressGesture {
+            return !isHorizontalSeeking && zoomScale <= 1.05
+        }
         if gestureRecognizer === zoomPanGesture {
             return zoomScale > 1.01
         }
         if gestureRecognizer === verticalAdjustPanGesture {
-            guard zoomScale <= 1.01, AppPreferences.shared.enableBrightnessVolumeGestures else {
+            guard !isHorizontalSeeking, zoomScale <= 1.01, AppPreferences.shared.enableBrightnessVolumeGestures else {
                 return false
             }
             let x = verticalAdjustPanGesture.location(in: gestureSurface).x
@@ -2524,6 +2708,23 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
             let velocity = verticalAdjustPanGesture.velocity(in: gestureSurface)
             return abs(velocity.y) > abs(velocity.x) * 1.5
         }
+        if gestureRecognizer === horizontalSeekPanGesture {
+            guard !isHolding2x,
+                  !isEngineLoading,
+                  !scrubber.isScrubbing,
+                  activeVerticalAdjust == nil,
+                  zoomScale <= 1.01,
+                  currentDuration > 0 else {
+                return false
+            }
+            let w = gestureSurface.bounds.width
+            let x = horizontalSeekPanGesture.location(in: gestureSurface).x
+            guard w > 40.0, x > 16.0, x < w - 16.0 else {
+                return false
+            }
+            let velocity = horizontalSeekPanGesture.velocity(in: gestureSurface)
+            return abs(velocity.x) > abs(velocity.y) * 1.5
+        }
         return true
     }
 
@@ -2531,8 +2732,10 @@ extension VideoPlayerViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        if (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer === zoomPanGesture) ||
-           (gestureRecognizer === zoomPanGesture && otherGestureRecognizer is UIPinchGestureRecognizer) {
+        // Explicit isolation: ONLY pinch + zoom-pan may run simultaneously.
+        // horizontalSeekPanGesture must never recognize simultaneously with verticalAdjustPanGesture, zoomPanGesture, pinchGesture, or longPressGesture.
+        if (gestureRecognizer === pinchGesture && otherGestureRecognizer === zoomPanGesture) ||
+           (gestureRecognizer === zoomPanGesture && otherGestureRecognizer === pinchGesture) {
             return true
         }
         return false
