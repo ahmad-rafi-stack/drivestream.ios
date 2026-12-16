@@ -96,6 +96,11 @@ final class VideoPlayerViewController: UIViewController {
     private var isMuted = false
     private var isFillMode = false
     private var playbackSpeed: Double = 1.0
+    private var videoFilters = VideoFilterSettings()
+    private var currentChapters: [MediaChapter] = []
+    private var currentChapterIndex: Int = -1
+    private var sleepTimerEndDate: Date?
+    private var sleepTimer: Timer?
     private var currentPosition: Double = 0
     private var currentDuration: Double = 0
     private var isEngineLoading = true
@@ -1057,6 +1062,7 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(false)
+        updateActiveFilterIndicator()
         lockOverlay.activateLockOverlay()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
@@ -1081,6 +1087,7 @@ final class VideoPlayerViewController: UIViewController {
             for: .normal
         )
         setHUDVisible(true)
+        updateActiveFilterIndicator()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
 
         syncEngineUIState()
@@ -1124,6 +1131,8 @@ final class VideoPlayerViewController: UIViewController {
         resetZoom(showToast: false)
 
         hasAppliedFolderTrackPrefs = false
+        currentChapters = []
+        currentChapterIndex = -1
         autoLoadedExternalSubIds.removeAll()
         inFlightExternalSubIds.removeAll()
         externalSubTask?.cancel()
@@ -1145,6 +1154,7 @@ final class VideoPlayerViewController: UIViewController {
         engine.setSpeed(playbackSpeed)
         engine.setFill(isFillMode)
         engine.setVolume(volumeBoostPercent)
+        engine.setVideoFilters(videoFilters)
         syncEngineUIState()
     }
 
@@ -1351,8 +1361,11 @@ final class VideoPlayerViewController: UIViewController {
         case .tracksChanged(let tracks):
             applyFolderTrackPreferencesIfNeeded(tracks: tracks)
 
-        case .chaptersChanged, .currentChapterChanged:
-            break
+        case .chaptersChanged(let chapters):
+            currentChapters = chapters
+
+        case .currentChapterChanged(let idx):
+            currentChapterIndex = idx
 
         case .ended:
             break
@@ -1886,6 +1899,7 @@ final class VideoPlayerViewController: UIViewController {
         engine?.setSpeed(playbackSpeed)
         engine?.setFill(isFillMode)
         engine?.setVolume(volumeBoostPercent)
+        engine?.setVideoFilters(videoFilters)
     }
 
     private func clampPan(for size: CGSize) {
@@ -1955,9 +1969,15 @@ final class VideoPlayerViewController: UIViewController {
 
     private func scheduleHUDAutoHide() {
         cancelHUDAutoHide()
-        guard hudVisible, !isScreenLocked, !isPaused, !scrubber.isScrubbing else { return }
+        guard hudVisible, !isScreenLocked, !isPaused, !scrubber.isScrubbing, presentedViewController == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isScreenLocked, !self.isPaused, !self.scrubber.isScrubbing else { return }
+            guard let self = self,
+                  !self.isScreenLocked,
+                  !self.isPaused,
+                  !self.scrubber.isScrubbing,
+                  self.presentedViewController == nil else {
+                return
+            }
             self.setHUDVisible(false)
         }
         hudAutoHideWorkItem = work
@@ -2051,11 +2071,109 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handleMoreOptionsTapped() {
-        scheduleHUDAutoHide()
+        presentOptionsSheet(initialPage: .mainMenu)
     }
 
     @objc private func handleActiveFilterIndicatorTapped() {
-        scheduleHUDAutoHide()
+        presentOptionsSheet(initialPage: .videoFilters)
+    }
+
+    private func presentOptionsSheet(initialPage: PlayerOptionsSheetViewController.Page) {
+        guard !hasShutDown, !isScreenLocked, presentedViewController == nil else { return }
+        cancelHUDAutoHide()
+
+        let sheet = PlayerOptionsSheetViewController(
+            initialPage: initialPage,
+            filters: videoFilters,
+            chapters: currentChapters,
+            currentChapterIndex: currentChapterIndex,
+            sleepTimerRemainingProvider: { [weak self] in
+                guard let endDate = self?.sleepTimerEndDate else { return nil }
+                let remaining = endDate.timeIntervalSinceNow
+                return remaining > 0 ? remaining : nil
+            }
+        )
+        sheet.onFiltersChanged = { [weak self] updated in
+            guard let self = self else { return }
+            self.videoFilters = updated
+            self.engine?.setVideoFilters(updated)
+            self.updateActiveFilterIndicator()
+        }
+        sheet.onSetSleepTimer = { [weak self] duration in
+            self?.startSleepTimer(duration: duration)
+        }
+        sheet.onCancelSleepTimer = { [weak self] in
+            self?.cancelSleepTimer(showToast: true)
+        }
+        sheet.onSelectChapter = { [weak self] chapter in
+            guard let self = self else { return }
+            let target = self.clampPosition(chapter.startTime)
+            self.scrubber.lockToTarget(target)
+            self.updateTimeLabel(position: target, duration: self.currentDuration)
+            self.engine?.seek(to: target, exact: true)
+            let name = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.showToast(name.isEmpty ? "Melompat ke babak" : name)
+        }
+        sheet.onDismissed = { [weak self] in
+            self?.scheduleHUDAutoHide()
+        }
+
+        present(sheet, animated: true)
+    }
+
+    private func updateActiveFilterIndicator() {
+        let show = videoFilters.isActive && !isScreenLocked
+        activeFilterIndicatorButton.isHidden = !show
+        let amber = UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+        moreOptionsButton.tintColor = (videoFilters.isActive || sleepTimerEndDate != nil) ? amber : .white
+    }
+
+    private func startSleepTimer(duration: TimeInterval) {
+        guard duration > 0 else { return }
+        cancelSleepTimer(showToast: false)
+        sleepTimerEndDate = Date().addingTimeInterval(duration)
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.sleepTimerTick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sleepTimer = timer
+        updateActiveFilterIndicator()
+
+        let mins = max(1, Int(ceil(duration / 60.0)))
+        let h = mins / 60
+        let m = mins % 60
+        let text = h > 0 ? (m > 0 ? "\(h) jam \(m) mnt" : "\(h) jam") : "\(m) mnt"
+        showToast("Waktu tidur: \(text)")
+    }
+
+    private func cancelSleepTimer(showToast shouldToast: Bool) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerEndDate = nil
+        if !hasShutDown {
+            updateActiveFilterIndicator()
+        }
+        if shouldToast {
+            self.showToast("Pengatur waktu tidur dibatalkan")
+        }
+    }
+
+    private func sleepTimerTick() {
+        guard !hasShutDown, let endDate = sleepTimerEndDate else {
+            cancelSleepTimer(showToast: false)
+            return
+        }
+        guard Date() >= endDate else { return }
+
+        cancelSleepTimer(showToast: false)
+        isPaused = true
+        pendingPauseTarget = true
+        pendingPauseSetAt = CACurrentMediaTime()
+        updateCenterPlayButtonIcon()
+        cancelHUDAutoHide()
+        engine?.setPaused(true)
+        UIApplication.shared.isIdleTimerDisabled = false
+        showToast("Waktu tidur berakhir")
     }
 
     private func clampPosition(_ value: Double) -> Double {
@@ -2140,6 +2258,7 @@ final class VideoPlayerViewController: UIViewController {
     private func cancelTimersAndTasks() {
         diagHUDTimer?.invalidate()
         diagHUDTimer = nil
+        cancelSleepTimer(showToast: false)
         hudAutoHideWorkItem?.cancel()
         toastHideWorkItem?.cancel()
         singleTapWorkItem?.cancel()
@@ -2160,6 +2279,7 @@ final class VideoPlayerViewController: UIViewController {
     @objc private func handleCloseTapped() {
         guard !hasShutDown else { return }
         hasShutDown = true
+        UIApplication.shared.isIdleTimerDisabled = false
         restoreScreenBrightnessIfAdjusted()
         resetRotationMaskImmediately()
         setScrubTimePillVisible(false, animated: false)
@@ -2188,8 +2308,11 @@ final class VideoPlayerViewController: UIViewController {
         engine?.setPaused(targetPaused)
         if targetPaused {
             cancelHUDAutoHide()
-        } else if !isScreenLocked {
-            scheduleHUDAutoHide()
+        } else {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if !isScreenLocked {
+                scheduleHUDAutoHide()
+            }
         }
     }
 

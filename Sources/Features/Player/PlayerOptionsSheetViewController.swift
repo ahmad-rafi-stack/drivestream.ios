@@ -1,0 +1,729 @@
+import UIKit
+
+/// VLC-inspired translucent dark options sheet with 3 focused sub-panels:
+/// Video Filters (5 real-time libmpv sliders), Sleep Timer (Hours/Minutes picker), and Chapters.
+final class PlayerOptionsSheetViewController: UIViewController {
+    enum Page {
+        case mainMenu
+        case videoFilters
+        case sleepTimer
+        case chapters
+    }
+
+    private static let amberColor = UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+    private static let panelBackground = UIColor(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 25.0 / 255.0, alpha: 0.96)
+
+    var onFiltersChanged: ((VideoFilterSettings) -> Void)?
+    var onSetSleepTimer: ((TimeInterval) -> Void)?
+    var onCancelSleepTimer: (() -> Void)?
+    var onSelectChapter: ((MediaChapter) -> Void)?
+    var onDismissed: (() -> Void)?
+
+    private var currentPage: Page
+    private var filters: VideoFilterSettings
+    private let chapters: [MediaChapter]
+    private let currentChapterIndex: Int
+    private let sleepTimerRemainingProvider: () -> TimeInterval?
+
+    private let backdropView = UIView()
+    private let panelView = UIView()
+    private let headerBackButton = UIButton(type: .system)
+    private let headerTitleLabel = UILabel()
+    private var headerTitleLeadingConstraint: NSLayoutConstraint!
+    private let headerResetButton = UIButton(type: .system)
+    private let headerCloseButton = UIButton(type: .system)
+    private let contentContainer = UIView()
+
+    private var filterSliders: [(label: UILabel, slider: UISlider, valueLabel: UILabel, key: WritableKeyPath<VideoFilterSettings, Int>)] = []
+    private var sleepPicker: UIPickerView?
+    private var sleepSetButton: UIButton?
+    private var sleepStatusLabel: UILabel?
+    private var sleepCancelButton: UIButton?
+    private var selectedHours: Int = 0
+    private var selectedMinutes: Int = 30
+    private var chaptersTableView: UITableView?
+    private var mainMenuBadges: (filter: UILabel, sleep: UILabel, chapter: UILabel)?
+
+    init(
+        initialPage: Page = .mainMenu,
+        filters: VideoFilterSettings,
+        chapters: [MediaChapter],
+        currentChapterIndex: Int,
+        sleepTimerRemainingProvider: @escaping () -> TimeInterval?
+    ) {
+        self.currentPage = initialPage
+        self.filters = filters
+        self.chapters = chapters
+        self.currentChapterIndex = currentChapterIndex
+        self.sleepTimerRemainingProvider = sleepTimerRemainingProvider
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .overCurrentContext
+        modalTransitionStyle = .crossDissolve
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        return OrientationLockManager.shared.supportedInterfaceOrientations
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        return true
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        setupBackdrop()
+        setupPanel()
+        renderPage(currentPage, animated: false)
+    }
+
+    private func setupBackdrop() {
+        backdropView.translatesAutoresizingMaskIntoConstraints = false
+        backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+        view.addSubview(backdropView)
+
+        let dismissTap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTapped))
+        dismissTap.delegate = self
+        view.addGestureRecognizer(dismissTap)
+
+        NSLayoutConstraint.activate([
+            backdropView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private func setupPanel() {
+        panelView.translatesAutoresizingMaskIntoConstraints = false
+        panelView.backgroundColor = Self.panelBackground
+        panelView.layer.cornerRadius = 18
+        panelView.layer.borderWidth = 0.6
+        panelView.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        panelView.clipsToBounds = true
+        view.addSubview(panelView)
+
+        let backCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        headerBackButton.translatesAutoresizingMaskIntoConstraints = false
+        headerBackButton.setImage(UIImage(systemName: "chevron.left", withConfiguration: backCfg), for: .normal)
+        headerBackButton.tintColor = .white
+        headerBackButton.addTarget(self, action: #selector(handleHeaderBackTapped), for: .touchUpInside)
+
+        headerTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerTitleLabel.textColor = .white
+        headerTitleLabel.font = .systemFont(ofSize: 16, weight: .bold)
+
+        headerResetButton.translatesAutoresizingMaskIntoConstraints = false
+        headerResetButton.setTitle("Reset", for: .normal)
+        headerResetButton.setTitleColor(Self.amberColor, for: .normal)
+        headerResetButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        headerResetButton.addTarget(self, action: #selector(handleResetFiltersTapped), for: .touchUpInside)
+
+        let closeCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+        headerCloseButton.translatesAutoresizingMaskIntoConstraints = false
+        headerCloseButton.setImage(UIImage(systemName: "xmark", withConfiguration: closeCfg), for: .normal)
+        headerCloseButton.tintColor = UIColor.white.withAlphaComponent(0.75)
+        headerCloseButton.addTarget(self, action: #selector(handleCloseButtonTapped), for: .touchUpInside)
+
+        let separator = UIView()
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        separator.backgroundColor = UIColor.white.withAlphaComponent(0.10)
+
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        panelView.addSubview(headerBackButton)
+        panelView.addSubview(headerTitleLabel)
+        panelView.addSubview(headerResetButton)
+        panelView.addSubview(headerCloseButton)
+        panelView.addSubview(separator)
+        panelView.addSubview(contentContainer)
+
+        let preferredWidth = panelView.widthAnchor.constraint(equalToConstant: 420)
+        preferredWidth.priority = .defaultHigh
+        headerTitleLeadingConstraint = headerTitleLabel.leadingAnchor.constraint(equalTo: panelView.leadingAnchor, constant: 18)
+
+        NSLayoutConstraint.activate([
+            panelView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            panelView.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            panelView.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            panelView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            panelView.heightAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.heightAnchor, multiplier: 0.78),
+            preferredWidth,
+
+            headerBackButton.leadingAnchor.constraint(equalTo: panelView.leadingAnchor, constant: 10),
+            headerBackButton.topAnchor.constraint(equalTo: panelView.topAnchor, constant: 10),
+            headerBackButton.widthAnchor.constraint(equalToConstant: 34),
+            headerBackButton.heightAnchor.constraint(equalToConstant: 34),
+
+            headerTitleLabel.centerYAnchor.constraint(equalTo: headerBackButton.centerYAnchor),
+            headerTitleLeadingConstraint,
+
+            headerCloseButton.trailingAnchor.constraint(equalTo: panelView.trailingAnchor, constant: -10),
+            headerCloseButton.centerYAnchor.constraint(equalTo: headerBackButton.centerYAnchor),
+            headerCloseButton.widthAnchor.constraint(equalToConstant: 34),
+            headerCloseButton.heightAnchor.constraint(equalToConstant: 34),
+
+            headerResetButton.trailingAnchor.constraint(equalTo: headerCloseButton.leadingAnchor, constant: -6),
+            headerResetButton.centerYAnchor.constraint(equalTo: headerBackButton.centerYAnchor),
+
+            separator.topAnchor.constraint(equalTo: headerBackButton.bottomAnchor, constant: 8),
+            separator.leadingAnchor.constraint(equalTo: panelView.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: panelView.trailingAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 0.5),
+
+            contentContainer.topAnchor.constraint(equalTo: separator.bottomAnchor),
+            contentContainer.leadingAnchor.constraint(equalTo: panelView.leadingAnchor),
+            contentContainer.trailingAnchor.constraint(equalTo: panelView.trailingAnchor),
+            contentContainer.bottomAnchor.constraint(equalTo: panelView.bottomAnchor)
+        ])
+    }
+
+    private func renderPage(_ page: Page, animated: Bool) {
+        currentPage = page
+        contentContainer.subviews.forEach { $0.removeFromSuperview() }
+        filterSliders.removeAll()
+        sleepPicker = nil
+        sleepSetButton = nil
+        sleepStatusLabel = nil
+        sleepCancelButton = nil
+        chaptersTableView = nil
+        mainMenuBadges = nil
+
+        let isSubPage = (page != .mainMenu)
+        headerBackButton.isHidden = !isSubPage
+        headerResetButton.isHidden = (page != .videoFilters)
+        headerTitleLeadingConstraint.constant = isSubPage ? 44 : 18
+
+        UIView.animate(withDuration: animated ? 0.18 : 0.0) {
+            self.backdropView.backgroundColor = UIColor.black.withAlphaComponent(page == .videoFilters ? 0.08 : 0.32)
+        }
+
+        switch page {
+        case .mainMenu:
+            headerTitleLabel.text = "Opsi Pemutar"
+            buildMainMenu()
+        case .videoFilters:
+            headerTitleLabel.text = "Filter Video"
+            buildVideoFiltersPage()
+        case .sleepTimer:
+            headerTitleLabel.text = "Pengatur Waktu Tidur"
+            buildSleepTimerPage()
+        case .chapters:
+            headerTitleLabel.text = "Pilih Babak"
+            buildChaptersPage()
+        }
+    }
+
+    // MARK: - 1. Main Menu (3 Focused Items)
+
+    private func buildMainMenu() {
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 4
+        contentContainer.addSubview(stack)
+
+        let (filterRow, filterBadge) = makeMenuRow(
+            icon: "slider.horizontal.3",
+            title: "Filter Video",
+            action: #selector(handleOpenFilters)
+        )
+        let (sleepRow, sleepBadge) = makeMenuRow(
+            icon: "moon.zzz.fill",
+            title: "Pengatur Waktu Tidur",
+            action: #selector(handleOpenSleepTimer)
+        )
+        let (chapterRow, chapterBadge) = makeMenuRow(
+            icon: "list.bullet",
+            title: "Pilih Babak",
+            action: #selector(handleOpenChapters)
+        )
+
+        mainMenuBadges = (filterBadge, sleepBadge, chapterBadge)
+        refreshMainMenuBadges()
+
+        stack.addArrangedSubview(filterRow)
+        stack.addArrangedSubview(sleepRow)
+        stack.addArrangedSubview(chapterRow)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -12)
+        ])
+    }
+
+    private func refreshMainMenuBadges() {
+        guard let badges = mainMenuBadges else { return }
+        if filters.isActive {
+            badges.filter.text = "Aktif"
+            badges.filter.textColor = Self.amberColor
+        } else {
+            badges.filter.text = ""
+        }
+
+        if let remaining = sleepTimerRemainingProvider(), remaining > 0 {
+            badges.sleep.text = formatSleepRemaining(remaining)
+            badges.sleep.textColor = Self.amberColor
+        } else {
+            badges.sleep.text = "Mati"
+            badges.sleep.textColor = UIColor.white.withAlphaComponent(0.55)
+        }
+
+        if chapters.isEmpty {
+            badges.chapter.text = "Tidak ada"
+            badges.chapter.textColor = UIColor.white.withAlphaComponent(0.55)
+        } else {
+            badges.chapter.text = "\(chapters.count) babak"
+            badges.chapter.textColor = UIColor.white.withAlphaComponent(0.75)
+        }
+    }
+
+    private func makeMenuRow(icon: String, title: String, action: Selector) -> (UIControl, UILabel) {
+        let row = UIControl()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.backgroundColor = UIColor.white.withAlphaComponent(0.06)
+        row.layer.cornerRadius = 12
+        row.addTarget(self, action: action, for: .touchUpInside)
+
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        let iconView = UIImageView(image: UIImage(systemName: icon, withConfiguration: iconCfg))
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.tintColor = .white
+        iconView.contentMode = .scaleAspectFit
+        iconView.isUserInteractionEnabled = false
+
+        let titleLbl = UILabel()
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
+        titleLbl.text = title
+        titleLbl.textColor = .white
+        titleLbl.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLbl.isUserInteractionEnabled = false
+
+        let badgeLbl = UILabel()
+        badgeLbl.translatesAutoresizingMaskIntoConstraints = false
+        badgeLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        badgeLbl.textAlignment = .right
+        badgeLbl.isUserInteractionEnabled = false
+
+        let chevron = UIImageView(
+            image: UIImage(
+                systemName: "chevron.right",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            )
+        )
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        chevron.tintColor = UIColor.white.withAlphaComponent(0.45)
+        chevron.isUserInteractionEnabled = false
+
+        row.addSubview(iconView)
+        row.addSubview(titleLbl)
+        row.addSubview(badgeLbl)
+        row.addSubview(chevron)
+
+        NSLayoutConstraint.activate([
+            row.heightAnchor.constraint(equalToConstant: 50),
+
+            iconView.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+            iconView.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 22),
+            iconView.heightAnchor.constraint(equalToConstant: 22),
+
+            titleLbl.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            titleLbl.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            chevron.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+            chevron.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            badgeLbl.trailingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -8),
+            badgeLbl.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            badgeLbl.leadingAnchor.constraint(greaterThanOrEqualTo: titleLbl.trailingAnchor, constant: 8)
+        ])
+
+        return (row, badgeLbl)
+    }
+
+    // MARK: - 2. Video Filters Sub-Panel (Real-time mpv Shaders)
+
+    private func buildVideoFiltersPage() {
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = true
+        contentContainer.addSubview(scroll)
+
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 12
+        scroll.addSubview(stack)
+
+        let specs: [(String, WritableKeyPath<VideoFilterSettings, Int>)] = [
+            ("Kecerahan", \.brightness),
+            ("Kontras", \.contrast),
+            ("Rona", \.hue),
+            ("Saturasi", \.saturation),
+            ("Gamma", \.gamma)
+        ]
+
+        for (idx, spec) in specs.enumerated() {
+            let row = UIView()
+            let titleLbl = UILabel()
+            titleLbl.text = spec.0
+            titleLbl.textColor = .white
+            titleLbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+
+            let valueLbl = UILabel()
+            let initialVal = filters[keyPath: spec.1]
+            valueLbl.text = formatFilterValue(initialVal)
+            valueLbl.textColor = initialVal == 0 ? UIColor.white.withAlphaComponent(0.65) : Self.amberColor
+            valueLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+            valueLbl.textAlignment = .right
+
+            let topRow = UIStackView(arrangedSubviews: [titleLbl, valueLbl])
+            topRow.translatesAutoresizingMaskIntoConstraints = false
+            topRow.axis = .horizontal
+            topRow.alignment = .center
+
+            let slider = UISlider()
+            slider.translatesAutoresizingMaskIntoConstraints = false
+            slider.minimumValue = -100
+            slider.maximumValue = 100
+            slider.value = Float(initialVal)
+            slider.minimumTrackTintColor = Self.amberColor
+            slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.24)
+            slider.thumbTintColor = Self.amberColor
+            slider.tag = idx
+            slider.addTarget(self, action: #selector(handleFilterSliderChanged(_:)), for: .valueChanged)
+
+            row.addSubview(topRow)
+            row.addSubview(slider)
+
+            NSLayoutConstraint.activate([
+                topRow.topAnchor.constraint(equalTo: row.topAnchor),
+                topRow.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                topRow.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+
+                slider.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 4),
+                slider.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                slider.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                slider.bottomAnchor.constraint(equalTo: row.bottomAnchor)
+            ])
+
+            filterSliders.append((titleLbl, slider, valueLbl, spec.1))
+            stack.addArrangedSubview(row)
+        }
+
+        let scrollHeight = scroll.heightAnchor.constraint(equalTo: stack.heightAnchor, constant: 26)
+        scrollHeight.priority = .defaultLow
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            scrollHeight,
+
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16)
+        ])
+    }
+
+    // MARK: - 3. Sleep Timer Sub-Panel
+
+    private func buildSleepTimerPage() {
+        let container = UIStackView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.axis = .vertical
+        container.spacing = 10
+        contentContainer.addSubview(container)
+
+        let existingRemaining = sleepTimerRemainingProvider()
+        if let rem = existingRemaining, rem > 0 {
+            let totalMins = max(1, Int(ceil(rem / 60.0)))
+            selectedHours = min(5, totalMins / 60)
+            selectedMinutes = totalMins % 60
+        } else {
+            selectedHours = 0
+            selectedMinutes = 30
+        }
+
+        let statusLbl = UILabel()
+        statusLbl.textAlignment = .center
+        statusLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        if let rem = existingRemaining, rem > 0 {
+            statusLbl.text = "Aktif: \(formatSleepRemaining(rem)) lagi"
+            statusLbl.textColor = Self.amberColor
+        } else {
+            statusLbl.text = "Video otomatis berhenti saat waktu habis"
+            statusLbl.textColor = UIColor.white.withAlphaComponent(0.65)
+        }
+        sleepStatusLabel = statusLbl
+
+        let picker = UIPickerView()
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        picker.dataSource = self
+        picker.delegate = self
+        picker.selectRow(selectedHours, inComponent: 0, animated: false)
+        picker.selectRow(selectedMinutes, inComponent: 1, animated: false)
+        sleepPicker = picker
+
+        let setBtn = UIButton(type: .system)
+        setBtn.setTitle("Set", for: .normal)
+        setBtn.setTitleColor(.black, for: .normal)
+        setBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
+        setBtn.backgroundColor = Self.amberColor
+        setBtn.layer.cornerRadius = 11
+        setBtn.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        setBtn.addTarget(self, action: #selector(handleSetSleepTimerTapped), for: .touchUpInside)
+        sleepSetButton = setBtn
+
+        let cancelBtn = UIButton(type: .system)
+        cancelBtn.setTitle("Batalkan Timer", for: .normal)
+        cancelBtn.setTitleColor(.systemRed, for: .normal)
+        cancelBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        cancelBtn.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        cancelBtn.layer.cornerRadius = 11
+        cancelBtn.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        cancelBtn.isHidden = (existingRemaining ?? 0) <= 0
+        cancelBtn.addTarget(self, action: #selector(handleCancelSleepTimerTapped), for: .touchUpInside)
+        sleepCancelButton = cancelBtn
+
+        container.addArrangedSubview(statusLbl)
+        container.addArrangedSubview(picker)
+        container.addArrangedSubview(setBtn)
+        container.addArrangedSubview(cancelBtn)
+
+        picker.heightAnchor.constraint(equalToConstant: 148).isActive = true
+
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 12),
+            container.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -14),
+            container.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 16),
+            container.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -16)
+        ])
+
+        updateSleepSetButtonState()
+    }
+
+    // MARK: - 4. Chapters Sub-Panel
+
+    private func buildChaptersPage() {
+        if chapters.isEmpty {
+            let emptyLbl = UILabel()
+            emptyLbl.translatesAutoresizingMaskIntoConstraints = false
+            emptyLbl.text = "Tidak ada babak pada video ini"
+            emptyLbl.textColor = UIColor.white.withAlphaComponent(0.65)
+            emptyLbl.font = .systemFont(ofSize: 14, weight: .medium)
+            emptyLbl.textAlignment = .center
+            contentContainer.addSubview(emptyLbl)
+
+            NSLayoutConstraint.activate([
+                emptyLbl.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 42),
+                emptyLbl.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -42),
+                emptyLbl.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 20),
+                emptyLbl.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -20)
+            ])
+            return
+        }
+
+        let table = UITableView(frame: .zero, style: .plain)
+        table.translatesAutoresizingMaskIntoConstraints = false
+        table.backgroundColor = .clear
+        table.separatorColor = UIColor.white.withAlphaComponent(0.10)
+        table.rowHeight = 46
+        table.dataSource = self
+        table.delegate = self
+        table.register(UITableViewCell.self, forCellReuseIdentifier: "ChapterCell")
+        chaptersTableView = table
+        contentContainer.addSubview(table)
+
+        let preferredTableHeight = min(CGFloat(chapters.count) * 46.0 + 8.0, 290.0)
+        let heightConstraint = table.heightAnchor.constraint(equalToConstant: preferredTableHeight)
+        heightConstraint.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            table.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            table.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            table.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            table.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            heightConstraint
+        ])
+
+        if currentChapterIndex >= 0 && currentChapterIndex < chapters.count {
+            DispatchQueue.main.async {
+                table.scrollToRow(at: IndexPath(row: self.currentChapterIndex, section: 0), at: .middle, animated: false)
+            }
+        }
+    }
+
+    // MARK: - Actions & Formatting
+
+    @objc private func handleBackdropTapped() {
+        dismissSheet()
+    }
+
+    @objc private func handleCloseButtonTapped() {
+        dismissSheet()
+    }
+
+    @objc private func handleHeaderBackTapped() {
+        renderPage(.mainMenu, animated: true)
+    }
+
+    @objc private func handleOpenFilters() {
+        renderPage(.videoFilters, animated: true)
+    }
+
+    @objc private func handleOpenSleepTimer() {
+        renderPage(.sleepTimer, animated: true)
+    }
+
+    @objc private func handleOpenChapters() {
+        renderPage(.chapters, animated: true)
+    }
+
+    @objc private func handleFilterSliderChanged(_ sender: UISlider) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < filterSliders.count else { return }
+        let rounded = Int(sender.value.rounded())
+        sender.setValue(Float(rounded), animated: false)
+        let spec = filterSliders[idx]
+        filters[keyPath: spec.key] = rounded
+        spec.valueLabel.text = formatFilterValue(rounded)
+        spec.valueLabel.textColor = rounded == 0 ? UIColor.white.withAlphaComponent(0.65) : Self.amberColor
+        onFiltersChanged?(filters)
+    }
+
+    @objc private func handleResetFiltersTapped() {
+        filters = VideoFilterSettings()
+        for item in filterSliders {
+            item.slider.setValue(0, animated: true)
+            item.valueLabel.text = "0"
+            item.valueLabel.textColor = UIColor.white.withAlphaComponent(0.65)
+        }
+        onFiltersChanged?(filters)
+    }
+
+    @objc private func handleSetSleepTimerTapped() {
+        let totalSeconds = TimeInterval((selectedHours * 3600) + (selectedMinutes * 60))
+        guard totalSeconds > 0 else { return }
+        onSetSleepTimer?(totalSeconds)
+        dismissSheet()
+    }
+
+    @objc private func handleCancelSleepTimerTapped() {
+        onCancelSleepTimer?()
+        dismissSheet()
+    }
+
+    private func updateSleepSetButtonState() {
+        let valid = (selectedHours > 0 || selectedMinutes > 0)
+        sleepSetButton?.isEnabled = valid
+        sleepSetButton?.alpha = valid ? 1.0 : 0.4
+    }
+
+    private func dismissSheet() {
+        dismiss(animated: true) { [weak self] in
+            self?.onDismissed?()
+        }
+    }
+
+    private func formatFilterValue(_ value: Int) -> String {
+        if value > 0 {
+            return "+\(value)"
+        }
+        return "\(value)"
+    }
+
+    private func formatSleepRemaining(_ seconds: TimeInterval) -> String {
+        let totalMins = max(1, Int(ceil(seconds / 60.0)))
+        let h = totalMins / 60
+        let m = totalMins % 60
+        if h > 0 {
+            return m > 0 ? "\(h) j \(m) mnt" : "\(h) jam"
+        }
+        return "\(m) mnt"
+    }
+}
+
+// MARK: - Picker, TableView & Backdrop Gesture
+
+extension PlayerOptionsSheetViewController: UIPickerViewDataSource, UIPickerViewDelegate {
+    func numberOfComponents(in pickerView: UIPickerView) -> Int {
+        return 2
+    }
+
+    func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
+        return component == 0 ? 6 : 60
+    }
+
+    func pickerView(_ pickerView: UIPickerView, attributedTitleForRow row: Int, forComponent component: Int) -> NSAttributedString? {
+        let title = (component == 0) ? "\(row) jam" : "\(row) mnt"
+        return NSAttributedString(
+            string: title,
+            attributes: [.foregroundColor: UIColor.white]
+        )
+    }
+
+    func pickerView(_ pickerView: UIPickerView, didSelectRow row: Int, inComponent component: Int) {
+        if component == 0 {
+            selectedHours = row
+        } else {
+            selectedMinutes = row
+        }
+        updateSleepSetButtonState()
+    }
+}
+
+extension PlayerOptionsSheetViewController: UITableViewDataSource, UITableViewDelegate {
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        return chapters.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "ChapterCell", for: indexPath)
+        let chapter = chapters[indexPath.row]
+        let isActive = (indexPath.row == currentChapterIndex)
+
+        cell.backgroundColor = isActive ? Self.amberColor.withAlphaComponent(0.14) : .clear
+        let selectedBg = UIView()
+        selectedBg.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+        cell.selectedBackgroundView = selectedBg
+
+        var cfg = UIListContentConfiguration.valueCell()
+        let rawTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.text = rawTitle.isEmpty ? "Babak \(indexPath.row + 1)" : rawTitle
+        cfg.secondaryText = AppPreferences.formatClock(chapter.startTime)
+        cfg.textProperties.color = isActive ? Self.amberColor : .white
+        cfg.textProperties.font = .systemFont(ofSize: 14, weight: isActive ? .bold : .medium)
+        cfg.secondaryTextProperties.color = isActive ? Self.amberColor : UIColor.white.withAlphaComponent(0.65)
+        cfg.secondaryTextProperties.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        if isActive {
+            cfg.image = UIImage(systemName: "play.fill")
+            cfg.imageProperties.tintColor = Self.amberColor
+        }
+        cell.contentConfiguration = cfg
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        let chapter = chapters[indexPath.row]
+        onSelectChapter?(chapter)
+        dismissSheet()
+    }
+}
+
+extension PlayerOptionsSheetViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let loc = touch.location(in: view)
+        return !panelView.frame.contains(loc)
+    }
+}
