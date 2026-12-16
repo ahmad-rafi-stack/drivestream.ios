@@ -1290,6 +1290,9 @@ final class VideoPlayerViewController: UIViewController {
         case .tracksChanged(let tracks):
             applyFolderTrackPreferencesIfNeeded(tracks: tracks)
 
+        case .chaptersChanged, .currentChapterChanged:
+            break
+
         case .ended:
             break
         }

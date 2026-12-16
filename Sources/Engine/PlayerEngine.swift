@@ -113,6 +113,29 @@ struct MediaTrack: Identifiable, Equatable {
     }
 }
 
+struct VideoFilterSettings: Equatable {
+    var brightness: Int = 0   // -100...100
+    var contrast: Int = 0     // -100...100
+    var hue: Int = 0          // -100...100
+    var saturation: Int = 0   // -100...100
+    var gamma: Int = 0        // -100...100
+
+    var isActive: Bool {
+        brightness != 0 || contrast != 0 || hue != 0 || saturation != 0 || gamma != 0
+    }
+}
+
+struct MediaChapter: Identifiable, Equatable {
+    let id: Int
+    let title: String
+    let startTime: Double
+    let endTime: Double
+
+    var duration: Double {
+        return max(0, endTime - startTime)
+    }
+}
+
 enum EngineLifecycleState: String {
     case idle
     case loading
@@ -147,6 +170,8 @@ enum PlayerEvent {
     case timeChanged(position: Double, duration: Double)
     case pauseChanged(Bool)
     case tracksChanged([MediaTrack])
+    case chaptersChanged([MediaChapter])
+    case currentChapterChanged(Int)
     case telemetryUpdated(PlayerTelemetry)
     case statusMessage(String?)
     case ended(reason: String, errorMessage: String?)
@@ -166,7 +191,10 @@ protocol PlayerEngine: AnyObject {
     func setSpeed(_ speed: Double)
     func setMuted(_ muted: Bool)
     func setVolume(_ percent: Double)
+    func setVideoFilters(_ filters: VideoFilterSettings)
+    func resetVideoFilters()
     func tracks() -> [MediaTrack]
+    func chapters() -> [MediaChapter]
     func select(_ track: MediaTrack?, kind: TrackKind)
     func addSubtitle(fileURL: URL)
     func setVideoEnabled(_ enabled: Bool)
