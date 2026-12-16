@@ -28,7 +28,7 @@ final class VideoPlayerViewController: UIViewController {
     private let horizontalSeekOverlay = UIView()
     private let horizontalSeekDeltaLabel = UILabel()
     private let horizontalSeekTimeLabel = UILabel()
-    private let speed2xPill = UILabel()
+    private let speed2xPill = UIView()
     private let toastLabel = UILabel()
     private let brightnessEdgeBar = VerticalAdjustHUDView(kind: .brightness)
     private let volumeEdgeBar = VerticalAdjustHUDView(kind: .volume)
@@ -547,15 +547,33 @@ final class VideoPlayerViewController: UIViewController {
         ])
 
         speed2xPill.translatesAutoresizingMaskIntoConstraints = false
-        speed2xPill.text = "  2x ⏩  "
-        speed2xPill.textColor = .white
-        speed2xPill.font = .systemFont(ofSize: 14, weight: .bold)
-        speed2xPill.backgroundColor = UIColor.black.withAlphaComponent(0.75)
-        speed2xPill.layer.cornerRadius = 14
+        speed2xPill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        speed2xPill.layer.cornerRadius = 13
         speed2xPill.clipsToBounds = true
         speed2xPill.alpha = 0
         speed2xPill.isUserInteractionEnabled = false
         view.addSubview(speed2xPill)
+
+        let speed2xLabel = UILabel()
+        speed2xLabel.text = "2x"
+        speed2xLabel.textColor = .white
+        speed2xLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+
+        let speed2xIcon = UIImageView(
+            image: UIImage(
+                systemName: "forward.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+            )
+        )
+        speed2xIcon.tintColor = .white
+        speed2xIcon.contentMode = .scaleAspectFit
+
+        let speed2xStack = UIStackView(arrangedSubviews: [speed2xLabel, speed2xIcon])
+        speed2xStack.translatesAutoresizingMaskIntoConstraints = false
+        speed2xStack.axis = .horizontal
+        speed2xStack.alignment = .center
+        speed2xStack.spacing = 4
+        speed2xPill.addSubview(speed2xStack)
 
         toastLabel.translatesAutoresizingMaskIntoConstraints = false
         toastLabel.textColor = .white
@@ -569,26 +587,26 @@ final class VideoPlayerViewController: UIViewController {
         view.addSubview(toastLabel)
 
         horizontalSeekOverlay.translatesAutoresizingMaskIntoConstraints = false
-        horizontalSeekOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.78)
-        horizontalSeekOverlay.layer.cornerRadius = 14
+        horizontalSeekOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.68)
+        horizontalSeekOverlay.layer.cornerRadius = 10
         horizontalSeekOverlay.clipsToBounds = true
         horizontalSeekOverlay.alpha = 0
         horizontalSeekOverlay.isUserInteractionEnabled = false
         view.addSubview(horizontalSeekOverlay)
 
         horizontalSeekDeltaLabel.textColor = .white
-        horizontalSeekDeltaLabel.font = .monospacedDigitSystemFont(ofSize: 22, weight: .bold)
+        horizontalSeekDeltaLabel.font = .monospacedDigitSystemFont(ofSize: 16.5, weight: .bold)
         horizontalSeekDeltaLabel.textAlignment = .center
 
-        horizontalSeekTimeLabel.textColor = UIColor.white.withAlphaComponent(0.82)
-        horizontalSeekTimeLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        horizontalSeekTimeLabel.textColor = UIColor.white.withAlphaComponent(0.80)
+        horizontalSeekTimeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         horizontalSeekTimeLabel.textAlignment = .center
 
         let horizontalSeekStack = UIStackView(arrangedSubviews: [horizontalSeekDeltaLabel, horizontalSeekTimeLabel])
         horizontalSeekStack.translatesAutoresizingMaskIntoConstraints = false
         horizontalSeekStack.axis = .vertical
         horizontalSeekStack.alignment = .center
-        horizontalSeekStack.spacing = 3
+        horizontalSeekStack.spacing = 2
         horizontalSeekOverlay.addSubview(horizontalSeekStack)
 
         brightnessEdgeBar.translatesAutoresizingMaskIntoConstraints = false
@@ -599,7 +617,11 @@ final class VideoPlayerViewController: UIViewController {
         NSLayoutConstraint.activate([
             speed2xPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
             speed2xPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            speed2xPill.heightAnchor.constraint(equalToConstant: 28),
+            speed2xPill.heightAnchor.constraint(equalToConstant: 26),
+            speed2xStack.topAnchor.constraint(equalTo: speed2xPill.topAnchor, constant: 5),
+            speed2xStack.bottomAnchor.constraint(equalTo: speed2xPill.bottomAnchor, constant: -5),
+            speed2xStack.leadingAnchor.constraint(equalTo: speed2xPill.leadingAnchor, constant: 11),
+            speed2xStack.trailingAnchor.constraint(equalTo: speed2xPill.trailingAnchor, constant: -11),
 
             toastLabel.topAnchor.constraint(equalTo: speed2xPill.bottomAnchor, constant: 10),
             toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -607,11 +629,11 @@ final class VideoPlayerViewController: UIViewController {
 
             horizontalSeekOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             horizontalSeekOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            horizontalSeekOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 148),
-            horizontalSeekStack.topAnchor.constraint(equalTo: horizontalSeekOverlay.topAnchor, constant: 10),
-            horizontalSeekStack.bottomAnchor.constraint(equalTo: horizontalSeekOverlay.bottomAnchor, constant: -10),
-            horizontalSeekStack.leadingAnchor.constraint(equalTo: horizontalSeekOverlay.leadingAnchor, constant: 18),
-            horizontalSeekStack.trailingAnchor.constraint(equalTo: horizontalSeekOverlay.trailingAnchor, constant: -18),
+            horizontalSeekOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
+            horizontalSeekStack.topAnchor.constraint(equalTo: horizontalSeekOverlay.topAnchor, constant: 8),
+            horizontalSeekStack.bottomAnchor.constraint(equalTo: horizontalSeekOverlay.bottomAnchor, constant: -8),
+            horizontalSeekStack.leadingAnchor.constraint(equalTo: horizontalSeekOverlay.leadingAnchor, constant: 14),
+            horizontalSeekStack.trailingAnchor.constraint(equalTo: horizontalSeekOverlay.trailingAnchor, constant: -14),
 
             brightnessEdgeBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 22),
             brightnessEdgeBar.centerYAnchor.constraint(equalTo: view.centerYAnchor),
