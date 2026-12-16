@@ -42,6 +42,8 @@ final class VideoPlayerViewController: UIViewController {
     // Offscreen MPVolumeView so right-side volume swipe adjusts system volume silently without native HUD
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 44))
     private var mpvFallbackVolume: Float = 1.0
+    private var volumeBoostPercent: Double = 100.0
+    private var suppressVolumeRestoreOneUntil: CFTimeInterval = 0
     private var outputVolumeObservation: NSKeyValueObservation?
     private var lastObservedSystemVolume: Float?
     private var lastGestureVolumeChangeAt: TimeInterval = 0
@@ -1067,6 +1069,7 @@ final class VideoPlayerViewController: UIViewController {
         engine.setMuted(isMuted)
         engine.setSpeed(playbackSpeed)
         engine.setFill(isFillMode)
+        engine.setVolume(volumeBoostPercent)
         syncEngineUIState()
     }
 
@@ -1534,7 +1537,7 @@ final class VideoPlayerViewController: UIViewController {
                 verticalAdjustStartValue = Float(UIScreen.main.brightness)
             } else if startX > width * 0.65 {
                 activeVerticalAdjust = .volume
-                verticalAdjustStartValue = currentSystemVolume()
+                verticalAdjustStartValue = currentUnifiedVolume()
             } else {
                 activeVerticalAdjust = nil
             }
@@ -1544,14 +1547,15 @@ final class VideoPlayerViewController: UIViewController {
             let dy = gesture.translation(in: gestureSurface).y
             let sensitivityHeight = max(220.0, gestureSurface.bounds.height * 0.65)
             let delta = Float(-dy / sensitivityHeight)
-            let newVal = max(0.0, min(1.0, verticalAdjustStartValue + delta))
 
             switch kind {
             case .brightness:
+                let newVal = max(0.0, min(1.0, verticalAdjustStartValue + delta))
                 UIScreen.main.brightness = CGFloat(newVal)
                 brightnessEdgeBar.show(value: newVal)
             case .volume:
-                applySystemVolume(newVal)
+                let newVal = max(0.0, min(2.0, verticalAdjustStartValue + delta))
+                applyUnifiedVolume(newVal)
                 volumeEdgeBar.show(value: newVal)
             }
 
@@ -1581,6 +1585,37 @@ final class VideoPlayerViewController: UIViewController {
         }
         let avVol = AVAudioSession.sharedInstance().outputVolume
         return avVol >= 0 ? avVol : mpvFallbackVolume
+    }
+
+    private func currentUnifiedVolume() -> Float {
+        if volumeBoostPercent > 100.0 {
+            return Float(min(2.0, volumeBoostPercent / 100.0))
+        }
+        return currentSystemVolume()
+    }
+
+    private func applyUnifiedVolume(_ unified: Float) {
+        let clamped = max(0.0, min(2.0, unified))
+        if clamped <= 1.0 {
+            if volumeBoostPercent != 100.0 {
+                volumeBoostPercent = 100.0
+                engine?.setVolume(100.0)
+            }
+            applySystemVolume(clamped)
+        } else {
+            let sysVol = currentSystemVolume()
+            if sysVol < 0.995 || (lastObservedSystemVolume ?? 0) < 0.995 {
+                applySystemVolume(1.0)
+            }
+            let targetBoost = max(101.0, min(200.0, (Double(clamped) * 100.0).rounded()))
+            if targetBoost != volumeBoostPercent {
+                volumeBoostPercent = targetBoost
+                engine?.setVolume(targetBoost)
+            }
+            if isMuted {
+                unmuteFromVolumeIncrease()
+            }
+        }
     }
 
     private func applySystemVolume(_ value: Float) {
@@ -1622,6 +1657,12 @@ final class VideoPlayerViewController: UIViewController {
         guard !hasShutDown else { return }
         let clamped = max(0.0, min(1.0, newVolume))
 
+        // Ignore programmatic restore-to-1.0 bounce-back when stepping hardware Volume Down during boost
+        if CACurrentMediaTime() < suppressVolumeRestoreOneUntil && clamped >= 0.99 {
+            lastObservedSystemVolume = clamped
+            return
+        }
+
         // Ignore duplicate callbacks with unchanged volume (prevents false HUD on player open)
         let previous = lastObservedSystemVolume
         if let previous = previous, abs(clamped - previous) < 0.001 {
@@ -1631,6 +1672,21 @@ final class VideoPlayerViewController: UIViewController {
 
         // Ignore changes originating from our own right-side swipe gesture
         if activeVerticalAdjust == .volume || (CACurrentMediaTime() - lastGestureVolumeChangeAt) < 0.25 {
+            return
+        }
+
+        // If user presses hardware Volume Down while boosted (>100%), step mpv boost down toward 100% first
+        if volumeBoostPercent > 100.0 && clamped < (previous ?? 1.0) - 0.001 {
+            volumeBoostPercent = max(100.0, volumeBoostPercent - 10.0)
+            engine?.setVolume(volumeBoostPercent)
+            if let slider = systemVolumeSlider() {
+                suppressVolumeRestoreOneUntil = CACurrentMediaTime() + 0.35
+                lastObservedSystemVolume = 1.0
+                slider.value = 1.0
+                slider.sendActions(for: .touchUpInside)
+            }
+            volumeEdgeBar.show(value: Float(volumeBoostPercent / 100.0))
+            volumeEdgeBar.scheduleFadeOut(after: 0.8)
             return
         }
 
@@ -1663,6 +1719,7 @@ final class VideoPlayerViewController: UIViewController {
         engine?.setMuted(isMuted)
         engine?.setSpeed(playbackSpeed)
         engine?.setFill(isFillMode)
+        engine?.setVolume(volumeBoostPercent)
     }
 
     private func clampPan(for size: CGSize) {

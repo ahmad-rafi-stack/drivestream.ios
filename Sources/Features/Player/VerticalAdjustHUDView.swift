@@ -1,18 +1,29 @@
 import UIKit
 
 /// Slim VLC-style vertical edge indicator for Brightness (left edge) and Volume (right edge).
-/// Displays icon on top + slim 4 pt vertical track (~148 pt tall) filled white bottom-to-top.
+/// Displays icon on top + slim 4 pt vertical track (~148 pt tall) filled white bottom-to-top,
+/// plus an amber `#F59E0B` boost overlay and percentage badge when volume is in 101%–200%.
 final class VerticalAdjustHUDView: UIView {
     enum Kind {
         case brightness
         case volume
     }
 
+    private static let boostAmberColor = UIColor(
+        red: 245.0 / 255.0,
+        green: 158.0 / 255.0,
+        blue: 11.0 / 255.0,
+        alpha: 1.0
+    )
+
     private let kind: Kind
     private let iconView = UIImageView()
     private let trackView = UIView()
     private let fillView = UIView()
+    private let boostFillView = UIView()
+    private let percentLabel = UILabel()
     private var fillHeightConstraint: NSLayoutConstraint?
+    private var boostFillHeightConstraint: NSLayoutConstraint?
     private var hideWorkItem: DispatchWorkItem?
 
     private let trackHeight: CGFloat = 148.0
@@ -54,7 +65,19 @@ final class VerticalAdjustHUDView: UIView {
         fillView.layer.cornerRadius = trackWidth * 0.5
         trackView.addSubview(fillView)
 
-        let stack = UIStackView(arrangedSubviews: [iconView, trackView])
+        boostFillView.translatesAutoresizingMaskIntoConstraints = false
+        boostFillView.backgroundColor = Self.boostAmberColor
+        boostFillView.layer.cornerRadius = trackWidth * 0.5
+        boostFillView.isHidden = true
+        trackView.addSubview(boostFillView)
+
+        percentLabel.translatesAutoresizingMaskIntoConstraints = false
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        percentLabel.textColor = Self.boostAmberColor
+        percentLabel.textAlignment = .center
+        percentLabel.isHidden = true
+
+        let stack = UIStackView(arrangedSubviews: [iconView, trackView, percentLabel])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.alignment = .center
@@ -63,6 +86,8 @@ final class VerticalAdjustHUDView: UIView {
 
         let fillHeight = fillView.heightAnchor.constraint(equalToConstant: 0)
         fillHeightConstraint = fillHeight
+        let boostFillHeight = boostFillView.heightAnchor.constraint(equalToConstant: 0)
+        boostFillHeightConstraint = boostFillHeight
 
         NSLayoutConstraint.activate([
             iconView.widthAnchor.constraint(equalToConstant: 18),
@@ -75,6 +100,11 @@ final class VerticalAdjustHUDView: UIView {
             fillView.trailingAnchor.constraint(equalTo: trackView.trailingAnchor),
             fillView.bottomAnchor.constraint(equalTo: trackView.bottomAnchor),
             fillHeight,
+
+            boostFillView.leadingAnchor.constraint(equalTo: trackView.leadingAnchor),
+            boostFillView.trailingAnchor.constraint(equalTo: trackView.trailingAnchor),
+            boostFillView.bottomAnchor.constraint(equalTo: trackView.bottomAnchor),
+            boostFillHeight,
 
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
@@ -114,8 +144,10 @@ final class VerticalAdjustHUDView: UIView {
     }
 
     private func updateVisuals(for value: Float) {
-        let clamped = max(0, min(1, value))
-        let pct = Int((clamped * 100).rounded())
+        let maxRange: Float = (kind == .volume) ? 2.0 : 1.0
+        let clamped = max(0, min(maxRange, value))
+        let pct = Int((clamped * 100.0).rounded())
+        let isBoosted = (kind == .volume && pct > 100)
 
         let symbolName: String
         switch kind {
@@ -133,10 +165,25 @@ final class VerticalAdjustHUDView: UIView {
             }
         }
 
+        iconView.tintColor = isBoosted ? Self.boostAmberColor : .white
         iconView.image = UIImage(
             systemName: symbolName,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         )
-        fillHeightConstraint?.constant = CGFloat(clamped) * trackHeight
+
+        if isBoosted {
+            fillHeightConstraint?.constant = trackHeight
+            let boostFraction = max(0.01, min(1.0, CGFloat(clamped - 1.0)))
+            boostFillHeightConstraint?.constant = boostFraction * trackHeight
+            boostFillView.isHidden = false
+            percentLabel.textColor = Self.boostAmberColor
+            percentLabel.text = "\(min(200, max(101, pct)))%"
+            percentLabel.isHidden = false
+        } else {
+            fillHeightConstraint?.constant = CGFloat(min(1.0, clamped)) * trackHeight
+            boostFillHeightConstraint?.constant = 0
+            boostFillView.isHidden = true
+            percentLabel.isHidden = true
+        }
     }
 }

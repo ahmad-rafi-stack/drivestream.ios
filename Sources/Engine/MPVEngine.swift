@@ -206,7 +206,7 @@ final class MPVEngine: PlayerEngine {
     }
 
     func setVolume(_ percent: Double) {
-        let clamped = max(0.0, min(100.0, percent))
+        let clamped = max(0.0, min(200.0, percent))
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
             self.setPropertyDoubleAsync(handle, "volume", clamped)
@@ -819,6 +819,8 @@ final class MPVEngine: PlayerEngine {
             ("sub-auto", "no"),
             ("slang", "id,ind,en,eng"),
             ("alang", "jpn,ja"),
+            ("volume-max", "200"),
+            ("volume", "100"),
             ("mute", "no") // PRD §7: unmuted by default
         ]
         for (key, value) in options {
