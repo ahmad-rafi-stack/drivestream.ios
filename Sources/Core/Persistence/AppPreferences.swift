@@ -83,6 +83,20 @@ final class AppPreferences: ObservableObject {
         return String(format: "%02d:%02d", m, s)
     }
 
+    static func formatSignedSeekDelta(_ deltaSeconds: Double) -> String {
+        guard deltaSeconds.isFinite else { return "+00:00" }
+        let total = Int(deltaSeconds.rounded())
+        let sign = total < 0 ? "-" : "+"
+        let absSec = abs(total)
+        let h = absSec / 3600
+        let m = (absSec % 3600) / 60
+        let s = absSec % 60
+        if h > 0 {
+            return String(format: "%@%d:%02d:%02d", sign, h, m, s)
+        }
+        return String(format: "%@%02d:%02d", sign, m, s)
+    }
+
     static func formatRemainingTime(position: Double, duration: Double) -> String {
         guard duration.isFinite, duration > 0 else { return "" }
         let remaining = max(0, duration - max(0, position))

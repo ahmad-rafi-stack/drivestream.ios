@@ -61,11 +61,11 @@ final class SeekRippleOverlayView: UIView {
         switch side {
         case .left:
             iconView.image = UIImage(systemName: "gobackward.10")
-            deltaLabel.text = "-\(abs(totalSeconds)) dtk"
+            deltaLabel.text = AppPreferences.formatSignedSeekDelta(Double(-abs(totalSeconds)))
             layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
         case .right:
             iconView.image = UIImage(systemName: "goforward.10")
-            deltaLabel.text = "+\(abs(totalSeconds)) dtk"
+            deltaLabel.text = AppPreferences.formatSignedSeekDelta(Double(abs(totalSeconds)))
             layer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
         }
 
