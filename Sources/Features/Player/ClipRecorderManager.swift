@@ -51,6 +51,7 @@ final class ClipRecorderManager {
     }
 
     private let writerQueue = DispatchQueue(label: "com.rafi.drivestream.cliprecorder.writer", qos: .userInitiated)
+    private let stateLock = NSLock()
     private var state: State = .idle
 
     private var assetWriter: AVAssetWriter?
@@ -73,13 +74,28 @@ final class ClipRecorderManager {
     private var startedAt: Date?
     private var maxDurationTimer: Timer?
     private var onAutoMaxDurationReached: (() -> Void)?
+    private var onRuntimeError: ((Error) -> Void)?
 
     var isRecordingOrStarting: Bool {
-        return writerQueue.sync { state == .starting || state == .recording }
+        let st = currentState()
+        return st == .starting || st == .recording
     }
 
     var isActivelyRecording: Bool {
-        return writerQueue.sync { state == .recording }
+        return currentState() == .recording
+    }
+
+    private func currentState() -> State {
+        stateLock.lock()
+        let current = state
+        stateLock.unlock()
+        return current
+    }
+
+    private func setState(_ newState: State) {
+        stateLock.lock()
+        state = newState
+        stateLock.unlock()
     }
 
     /// Removes orphaned temp clip files left behind after crash or jetsam.
@@ -113,15 +129,19 @@ final class ClipRecorderManager {
             return
         }
 
-        let canStart: Bool = writerQueue.sync {
-            guard self.state == .idle else { return false }
-            self.resetWriterStateLocked()
-            self.state = .starting
-            return true
-        }
-        guard canStart else {
+        stateLock.lock()
+        guard state == .idle else {
+            stateLock.unlock()
             DispatchQueue.main.async { onError(ClipRecorderError.alreadyRecording) }
             return
+        }
+        state = .starting
+        startedAt = nil
+        stateLock.unlock()
+
+        writerQueue.sync {
+            self.resetWriterObjectsLocked()
+            self.onRuntimeError = onError
         }
 
         self.onAutoMaxDurationReached = onAutoMaxDurationReached
@@ -142,7 +162,7 @@ final class ClipRecorderManager {
                 return
             }
             guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
-            self.writerQueue.async {
+            self.writerQueue.sync {
                 self.handleSampleBufferLocked(sampleBuffer, type: sampleBufferType)
             }
         }, completionHandler: { [weak self] error in
@@ -154,29 +174,34 @@ final class ClipRecorderManager {
                     category: "ClipRecorder",
                     "startCapture failed | domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription)"
                 )
-                self.writerQueue.async {
-                    self.abortAndCleanupLocked()
-                }
                 let wrapped = ClipRecorderError.replayKitFailed(
                     domain: nsErr.domain,
                     code: nsErr.code,
                     description: nsErr.localizedDescription
                 )
-                DispatchQueue.main.async {
-                    self.invalidateMaxDurationTimer()
-                    onError(wrapped)
+                self.writerQueue.async {
+                    self.abortAndCleanupLocked(nextState: .idle)
+                    DispatchQueue.main.async {
+                        self.invalidateMaxDurationTimer()
+                        onError(wrapped)
+                    }
                 }
                 return
             }
 
-            let transitioned: Bool = self.writerQueue.sync {
-                guard self.state == .starting else { return false }
+            self.stateLock.lock()
+            let transitioned: Bool
+            if self.state == .starting {
                 self.state = .recording
                 self.startedAt = Date()
-                return true
+                transitioned = true
+            } else {
+                transitioned = false
             }
+            self.stateLock.unlock()
+
             guard transitioned else {
-                // Stop was requested while starting
+                // Stop was requested while starting; stopCapture MUST run outside writerQueue.
                 RPScreenRecorder.shared().stopCapture(handler: nil)
                 return
             }
@@ -194,17 +219,20 @@ final class ClipRecorderManager {
             self.invalidateMaxDurationTimer()
         }
 
-        let shouldStop: Bool = writerQueue.sync {
-            guard self.state == .recording || self.state == .starting else { return false }
-            self.state = .stopping
-            return true
+        stateLock.lock()
+        let shouldStop = (state == .recording || state == .starting)
+        if shouldStop {
+            state = .stopping
         }
+        stateLock.unlock()
+
         guard shouldStop else {
             DispatchQueue.main.async { completion(.failure(ClipRecorderError.notRecording)) }
             return
         }
 
-        // Stop ReplayKit capture FIRST, then finalize AVAssetWriter on serial writerQueue so no late append can race.
+        // Stop ReplayKit capture FIRST outside writerQueue so writerQueue.sync sample callbacks never deadlock,
+        // then finalize AVAssetWriter asynchronously on serial writerQueue.
         RPScreenRecorder.shared().stopCapture { [weak self] stopError in
             guard let self = self else { return }
             if let stopError = stopError {
@@ -257,10 +285,13 @@ final class ClipRecorderManager {
     // MARK: - Private Writer Pipeline (writerQueue)
 
     private func handleSampleBufferLocked(_ sampleBuffer: CMSampleBuffer, type: RPSampleBufferType) {
-        guard state == .recording || state == .starting else { return }
+        let st = currentState()
+        guard st == .recording || st == .starting else { return }
 
         switch type {
         case .audioApp:
+            guard CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
+
             if assetWriter == nil {
                 // Capture actual audio sample rate & channels if an audioApp buffer arrives before first video frame
                 if let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
@@ -294,6 +325,17 @@ final class ClipRecorderManager {
             if audioInput.append(sampleBuffer) {
                 lastAudioPTS = pts
                 appendedAudioBuffers += 1
+            } else {
+                let writerStatus = writer.status
+                let detail = writer.error?.localizedDescription ?? "status=\(writerStatus.rawValue)"
+                DiagnosticLogger.shared.log(
+                    .error,
+                    category: "ClipRecorder",
+                    "audioInput.append failed | status=\(writerStatus.rawValue) err=\(detail)"
+                )
+                if writerStatus == .failed {
+                    handleRuntimeWriterFailureLocked(detail: detail)
+                }
             }
 
         case .video:
@@ -309,11 +351,13 @@ final class ClipRecorderManager {
             guard let writer = assetWriter else { return }
             if !hasStartedSession {
                 guard writer.startWriting() else {
+                    let detail = writer.error?.localizedDescription ?? "unknown"
                     DiagnosticLogger.shared.log(
                         .error,
                         category: "ClipRecorder",
-                        "AVAssetWriter.startWriting failed: \(writer.error?.localizedDescription ?? "unknown")"
+                        "AVAssetWriter.startWriting failed: \(detail)"
                     )
+                    handleRuntimeWriterFailureLocked(detail: detail)
                     return
                 }
                 writer.startSession(atSourceTime: pts)
@@ -329,6 +373,17 @@ final class ClipRecorderManager {
                 if vInput.append(sampleBuffer) {
                     lastVideoPTS = pts
                     appendedVideoFrames += 1
+                } else {
+                    let writerStatus = writer.status
+                    let detail = writer.error?.localizedDescription ?? "status=\(writerStatus.rawValue)"
+                    DiagnosticLogger.shared.log(
+                        .error,
+                        category: "ClipRecorder",
+                        "videoInput.append failed | status=\(writerStatus.rawValue) err=\(detail)"
+                    )
+                    if writerStatus == .failed {
+                        handleRuntimeWriterFailureLocked(detail: detail)
+                    }
                 }
             } else {
                 droppedVideoFrames += 1
@@ -379,16 +434,26 @@ final class ClipRecorderManager {
 
             guard writer.canAdd(vInput) else {
                 DiagnosticLogger.shared.log(.error, category: "ClipRecorder", "AVAssetWriter cannot add videoInput")
+                handleRuntimeWriterFailureLocked(detail: "Tidak dapat menambahkan video input ke writer")
                 return false
             }
             writer.add(vInput)
 
-            // Add audioAppInput BEFORE startWriting() using detected format if available, else 44100 Hz / 2 ch.
+            // Add audioAppInput BEFORE startWriting() using detected format + explicit AVChannelLayoutKey.
+            var channelLayout = AudioChannelLayout()
+            memset(&channelLayout, 0, MemoryLayout<AudioChannelLayout>.size)
+            channelLayout.mChannelLayoutTag = (detectedAudioChannels == 1)
+                ? kAudioChannelLayoutTag_Mono
+                : kAudioChannelLayoutTag_Stereo
+            let channelLayoutData = Data(bytes: &channelLayout, count: MemoryLayout<AudioChannelLayout>.size)
+            let audioBitrate = (detectedAudioChannels == 1) ? 64_000 : 128_000
+
             let audioSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: detectedAudioSampleRate,
                 AVNumberOfChannelsKey: detectedAudioChannels,
-                AVEncoderBitRateKey: 128_000
+                AVChannelLayoutKey: channelLayoutData,
+                AVEncoderBitRateKey: audioBitrate
             ]
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true
@@ -409,16 +474,46 @@ final class ClipRecorderManager {
             return true
         } catch {
             DiagnosticLogger.shared.log(.error, category: "ClipRecorder", "AVAssetWriter init failed: \(error.localizedDescription)")
+            handleRuntimeWriterFailureLocked(detail: error.localizedDescription)
             return false
         }
     }
 
+    private func handleRuntimeWriterFailureLocked(detail: String) {
+        stateLock.lock()
+        let shouldStop = (state == .recording || state == .starting)
+        if shouldStop {
+            state = .stopping
+        }
+        let errorCallback = onRuntimeError
+        onRuntimeError = nil
+        stateLock.unlock()
+
+        abortAndCleanupWriterObjectsLocked()
+
+        guard shouldStop else { return }
+        // stopCapture MUST run outside writerQueue to prevent deadlock with writerQueue.sync sample callbacks.
+        DispatchQueue.global(qos: .userInitiated).async {
+            RPScreenRecorder.shared().stopCapture { [weak self] _ in
+                self?.setState(.idle)
+            }
+        }
+        DispatchQueue.main.async {
+            self.invalidateMaxDurationTimer()
+            errorCallback?(ClipRecorderError.writerFailed(detail))
+        }
+    }
+
     private func finalizeWriterLocked(completion: @escaping (Result<(url: URL, duration: TimeInterval), Error>) -> Void) {
+        stateLock.lock()
+        let capturedStart = startedAt
+        stateLock.unlock()
+
         let elapsed: TimeInterval
         if firstVideoPTS.isValid && lastVideoPTS.isValid {
             elapsed = max(0, CMTimeGetSeconds(CMTimeSubtract(lastVideoPTS, firstVideoPTS)))
-        } else if let startedAt = startedAt {
-            elapsed = max(0, Date().timeIntervalSince(startedAt))
+        } else if let capturedStart = capturedStart {
+            elapsed = max(0, Date().timeIntervalSince(capturedStart))
         } else {
             elapsed = 0
         }
@@ -431,10 +526,27 @@ final class ClipRecorderManager {
               frames > 0,
               let writer = assetWriter,
               let url = outputURL else {
-            abortAndCleanupLocked()
-            DiagnosticLogger.shared.log(.warning, category: "ClipRecorder", "Recording stopped with 0 frames")
+            let writerErr = assetWriter?.error?.localizedDescription
+            let writerStatus = assetWriter?.status.rawValue ?? -1
+            abortAndCleanupLocked(nextState: .idle)
+            DiagnosticLogger.shared.log(
+                .warning,
+                category: "ClipRecorder",
+                "Recording stopped with 0 frames (writerStatus=\(writerStatus) err=\(writerErr ?? "none"))"
+            )
             DispatchQueue.main.async {
-                completion(.failure(ClipRecorderError.noFramesCaptured))
+                let err: Error = writerErr.map { ClipRecorderError.writerFailed($0) } ?? ClipRecorderError.noFramesCaptured
+                completion(.failure(err))
+            }
+            return
+        }
+
+        guard writer.status == .writing else {
+            let desc = writer.error?.localizedDescription ?? "status=\(writer.status.rawValue)"
+            abortAndCleanupLocked(nextState: .idle)
+            DiagnosticLogger.shared.log(.error, category: "ClipRecorder", "Writer not in writing state before finalize: \(desc)")
+            DispatchQueue.main.async {
+                completion(.failure(ClipRecorderError.writerFailed(desc)))
             }
             return
         }
@@ -447,7 +559,8 @@ final class ClipRecorderManager {
             self.writerQueue.async {
                 let writerStatus = writer.status
                 let writerErr = writer.error
-                self.resetWriterStateLocked()
+                self.resetWriterObjectsLocked()
+                self.setState(.idle)
 
                 if writerStatus == .completed, FileManager.default.fileExists(atPath: url.path) {
                     let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
@@ -478,15 +591,22 @@ final class ClipRecorderManager {
         }
     }
 
-    private func abortAndCleanupLocked() {
-        assetWriter?.cancelWriting()
+    private func abortAndCleanupLocked(nextState: State) {
+        abortAndCleanupWriterObjectsLocked()
+        setState(nextState)
+    }
+
+    private func abortAndCleanupWriterObjectsLocked() {
+        if let writer = assetWriter, writer.status == .writing {
+            writer.cancelWriting()
+        }
         if let url = outputURL {
             try? FileManager.default.removeItem(at: url)
         }
-        resetWriterStateLocked()
+        resetWriterObjectsLocked()
     }
 
-    private func resetWriterStateLocked() {
+    private func resetWriterObjectsLocked() {
         assetWriter = nil
         videoInput = nil
         audioAppInput = nil
@@ -500,8 +620,10 @@ final class ClipRecorderManager {
         appendedAudioBuffers = 0
         detectedAudioSampleRate = 44100.0
         detectedAudioChannels = 2
+        onRuntimeError = nil
+        stateLock.lock()
         startedAt = nil
-        state = .idle
+        stateLock.unlock()
     }
 
     private func scheduleMaxDurationTimer() {

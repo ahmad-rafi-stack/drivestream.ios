@@ -70,7 +70,7 @@ final class OrientationLockManager: ObservableObject {
     }
 
     /// Freezes the screen to whichever orientation is currently active (used by Screen Lock so lying down never flips 180°).
-    func pinCurrentOrientation(viewController: UIViewController? = nil) {
+    func pinCurrentOrientation(viewController: UIViewController? = nil, forceDeviceRotation: Bool = true) {
         let current = currentInterfaceOrientation
         let side: UIInterfaceOrientation
         switch current {
@@ -79,7 +79,7 @@ final class OrientationLockManager: ObservableObject {
         default:
             side = .landscapeRight
         }
-        applyMode(.pinned(side), viewController: viewController)
+        applyMode(.pinned(side), forceDeviceRotation: forceDeviceRotation, viewController: viewController)
     }
 
     /// Toggles between Landscape lock and Portrait/Free mode (works even when Control Center Portrait Lock is ON).
@@ -102,11 +102,17 @@ final class OrientationLockManager: ObservableObject {
     func applyMode(
         _ newMode: OrientationMode,
         forcePortraitOnFree: Bool = false,
+        forceDeviceRotation: Bool = true,
         viewController: UIViewController? = nil
     ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.applyMode(newMode, forcePortraitOnFree: forcePortraitOnFree, viewController: viewController)
+                self?.applyMode(
+                    newMode,
+                    forcePortraitOnFree: forcePortraitOnFree,
+                    forceDeviceRotation: forceDeviceRotation,
+                    viewController: viewController
+                )
             }
             return
         }
@@ -116,26 +122,28 @@ final class OrientationLockManager: ObservableObject {
 
         if #available(iOS 16.0, *) {
             viewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            let requestMask: UIInterfaceOrientationMask
-            if newMode == .free && forcePortraitOnFree {
-                requestMask = .portrait
-            } else {
-                requestMask = targetMask
-            }
-            let activeScene = windowScene ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
-            if let scene = activeScene {
-                let preferences = UIWindowScene.GeometryPreferences.iOS(
-                    interfaceOrientations: requestMask
-                )
-                scene.requestGeometryUpdate(preferences) { error in
-                    DiagnosticLogger.shared.log(
-                        .warning,
-                        category: "Orientation",
-                        "requestGeometryUpdate failed: \(error.localizedDescription)"
+            if forceDeviceRotation {
+                let requestMask: UIInterfaceOrientationMask
+                if newMode == .free && forcePortraitOnFree {
+                    requestMask = .portrait
+                } else {
+                    requestMask = targetMask
+                }
+                let activeScene = windowScene ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+                if let scene = activeScene {
+                    let preferences = UIWindowScene.GeometryPreferences.iOS(
+                        interfaceOrientations: requestMask
                     )
+                    scene.requestGeometryUpdate(preferences) { error in
+                        DiagnosticLogger.shared.log(
+                            .warning,
+                            category: "Orientation",
+                            "requestGeometryUpdate failed: \(error.localizedDescription)"
+                        )
+                    }
                 }
             }
-        } else {
+        } else if forceDeviceRotation {
             if let deviceOrientation = targetDeviceOrientation(for: newMode, forcePortraitOnFree: forcePortraitOnFree) {
                 UIDevice.current.setValue(deviceOrientation.rawValue, forKey: "orientation")
             }
@@ -145,7 +153,7 @@ final class OrientationLockManager: ObservableObject {
         DiagnosticLogger.shared.log(
             .info,
             category: "Orientation",
-            "Applied orientation mode=\(newMode.persistenceKey) (activeInterface=\(currentInterfaceOrientation.rawValue))"
+            "Applied orientation mode=\(newMode.persistenceKey) forceRotate=\(forceDeviceRotation) (activeInterface=\(currentInterfaceOrientation.rawValue))"
         )
     }
 

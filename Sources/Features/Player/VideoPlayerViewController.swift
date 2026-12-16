@@ -71,10 +71,11 @@ final class VideoPlayerViewController: UIViewController {
     private let fillButton = UIButton(type: .system)
     private let lockButton = UIButton(type: .system)
 
-    // 720p Clip Recording state (Opsi 2A: 100% clean full-screen clip, single tap 0ms to stop)
+    // 720p Clip Recording state (Opsi 2A: 100% clean full-screen clip, single tap to stop after 0.8s grace)
     private let clipRecorder = ClipRecorderManager()
     private var isRecordingClip = false
     private var isStartingClipRecord = false
+    private var clipRecordingStartedAt: CFTimeInterval = 0
     private var orientationModeBeforeRecording: OrientationMode?
     private var canvasTapGesture: UITapGestureRecognizer!
 
@@ -1166,9 +1167,8 @@ final class VideoPlayerViewController: UIViewController {
         lifecycleObservers = [
             nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
-                if self.isRecordingClip || self.isStartingClipRecord {
-                    self.stopClipRecording(reason: "willResignActive", saveResult: true)
-                }
+                // Do NOT stop clip recording on willResignActive because ReplayKit's system permission dialog
+                // ("Allow screen recording?") fires willResignActive while starting. Only stop on didEnterBackground.
                 self.scrubber.cancelActiveScrub()
                 self.setScrubTimePillVisible(false, animated: false)
                 self.syncEngineUIState()
@@ -1189,12 +1189,14 @@ final class VideoPlayerViewController: UIViewController {
                 guard let self = self else { return }
                 self.currentMetalView?.syncDrawableSize(reason: "VideoPlayerVC.didBecomeActive")
                 self.engine?.handleDidBecomeActive()
-                // Preserve lock & orientation state cleanly after returning from background
+                // Preserve lock & clean clip-recording state after returning from ReplayKit dialog or background
                 if self.isScreenLocked {
                     self.hudContainer.alpha = 0
                     self.hudContainer.isUserInteractionEnabled = false
                     self.gestureSurface.gestureRecognizers?.forEach { $0.isEnabled = false }
                     self.lockOverlay.isHidden = false
+                } else if self.isRecordingClip || self.isStartingClipRecord {
+                    self.hideAllOverlaysForClipRecording()
                 }
             },
             nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] _ in
@@ -1324,8 +1326,12 @@ final class VideoPlayerViewController: UIViewController {
     // MARK: - 60fps Canvas Gestures (No Haptics, Tight Double-Tap, Smooth Zoom Pan)
 
     @objc private func handleCanvasTap(_ gesture: UITapGestureRecognizer) {
-        // Opsi 2A: Instant 0ms stop on single tap anywhere during clean clip recording (bypasses 0.24s double-tap timer & keeps HUD hidden).
+        // Opsi 2A: Stop cleanly on single tap anywhere during clip recording after 0.8s start grace window
+        // (prevents lingering touch from ReplayKit permission dialog from aborting immediately).
         if isRecordingClip {
+            guard CACurrentMediaTime() - clipRecordingStartedAt >= 0.8 else {
+                return
+            }
             singleTapWorkItem?.cancel()
             singleTapWorkItem = nil
             stopClipRecording(reason: "tap", saveResult: true)
@@ -1706,7 +1712,7 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     private func setHUDVisible(_ visible: Bool) {
-        let effectiveVisible = isScreenLocked ? false : visible
+        let effectiveVisible = (isScreenLocked || isRecordingClip || isStartingClipRecord) ? false : visible
         hudVisible = effectiveVisible
         hudContainer.isUserInteractionEnabled = effectiveVisible
         UIView.animate(
@@ -2070,33 +2076,23 @@ final class VideoPlayerViewController: UIViewController {
         isStartingClipRecord = true
         cancelHUDAutoHide()
 
-        // Pin current orientation so AVAssetWriter dimensions stay locked for the entire clip
+        // Pin current orientation silently (without forcing UIDevice orientation swap) so AVAssetWriter dimensions stay locked
         if !isScreenLocked {
             orientationModeBeforeRecording = OrientationLockManager.shared.mode
-            OrientationLockManager.shared.pinCurrentOrientation(viewController: self)
+            OrientationLockManager.shared.pinCurrentOrientation(viewController: self, forceDeviceRotation: false)
         }
 
         // Opsi 2A: Hide ALL overlays cleanly BEFORE ReplayKit starts capturing frames
-        hudVisible = false
-        hudContainer.isUserInteractionEnabled = false
-        hudContainer.layer.removeAllAnimations()
-        hudContainer.alpha = 0
-        toastHideWorkItem?.cancel()
-        toastLabel.layer.removeAllAnimations()
-        toastLabel.alpha = 0
-        speed2xPill.alpha = 0
-        setScrubTimePillVisible(false, animated: false)
-        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
-        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
-        diagHUDContainer.isHidden = true
-        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        hideAllOverlaysForClipRecording()
 
         clipRecorder.startRecording(
             onStarted: { [weak self] in
                 guard let self = self else { return }
                 self.isStartingClipRecord = false
                 self.isRecordingClip = true
+                self.clipRecordingStartedAt = CACurrentMediaTime()
                 self.recordButton.tintColor = .systemRed
+                self.hideAllOverlaysForClipRecording()
             },
             onAutoMaxDurationReached: { [weak self] in
                 self?.stopClipRecording(reason: "maxDuration3m", saveResult: true)
@@ -2111,13 +2107,47 @@ final class VideoPlayerViewController: UIViewController {
         )
     }
 
+    private func hideAllOverlaysForClipRecording() {
+        cancelHUDAutoHide()
+        hudVisible = false
+        hudContainer.isUserInteractionEnabled = false
+        hudContainer.layer.removeAllAnimations()
+        hudContainer.alpha = 0
+        toastHideWorkItem?.cancel()
+        toastLabel.layer.removeAllAnimations()
+        toastLabel.alpha = 0
+        speed2xPill.alpha = 0
+        setScrubTimePillVisible(false, animated: false)
+        setSkipButton(chapterSkipPillButton, visible: false, title: nil, animated: false)
+        setSkipButton(manualSkipOPButton, visible: false, title: nil, animated: false)
+        diagHUDContainer.isHidden = true
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
+
     private func stopClipRecording(reason: String, saveResult: Bool) {
         guard isRecordingClip || isStartingClipRecord else { return }
         isRecordingClip = false
         isStartingClipRecord = false
+        clipRecordingStartedAt = 0
         recordButton.tintColor = .white
 
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        if reason == "didEnterBackground" {
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "DriveStreamClipCancel") {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
+        }
+
         clipRecorder.stopRecording { [weak self] result in
+            defer {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
             guard let self = self else { return }
             let shouldShowHUD = (reason == "tap" || reason == "button" || reason == "maxDuration3m") && !self.hasShutDown
             self.restoreUIAfterClipRecording(showHUD: shouldShowHUD)
@@ -2161,7 +2191,7 @@ final class VideoPlayerViewController: UIViewController {
         if let savedMode = orientationModeBeforeRecording {
             orientationModeBeforeRecording = nil
             if !isScreenLocked && !hasShutDown {
-                OrientationLockManager.shared.applyMode(savedMode, viewController: self)
+                OrientationLockManager.shared.applyMode(savedMode, forceDeviceRotation: false, viewController: self)
             }
         }
         if showHUD && !isScreenLocked && !hasShutDown {
