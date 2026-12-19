@@ -69,6 +69,7 @@ final class MPVEngine: PlayerEngine {
     private var currentChapters: [MediaChapter] = []
     private var currentChapterIndex: Int = -1
     private var appliedVideoFilters = VideoFilterSettings()
+    private var appliedSubtitleStyle: SubtitleStyleSettings?
     private var telemetry = PlayerTelemetry()
 
     private var recoveryWatchdogWorkItem: DispatchWorkItem?
@@ -246,6 +247,45 @@ final class MPVEngine: PlayerEngine {
 
     func resetVideoFilters() {
         setVideoFilters(VideoFilterSettings())
+    }
+
+    func setSubtitleStyle(_ style: SubtitleStyleSettings) {
+        let trimmedColor = style.colorHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = SubtitleStyleSettings(
+            fontName: style.fontName.trimmingCharacters(in: .whitespacesAndNewlines),
+            colorHex: trimmedColor.isEmpty ? "#FFFFFFFF" : trimmedColor,
+            scale: max(0.6, min(1.8, style.scale.isFinite ? style.scale : 1.0)),
+            isBold: style.isBold,
+            hasBackgroundBox: style.hasBackgroundBox,
+            overrideASSStyles: style.overrideASSStyles
+        )
+        commandQueue.async { [weak self] in
+            guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
+            let prev = self.appliedSubtitleStyle
+            if prev == nil && !normalized.isCustom {
+                self.appliedSubtitleStyle = normalized
+                return
+            }
+            if prev == nil || normalized.fontName != prev?.fontName {
+                self.setPropertyStringAsync(handle, "sub-font", normalized.fontName.isEmpty ? "sans-serif" : normalized.fontName)
+            }
+            if prev == nil || normalized.colorHex != prev?.colorHex {
+                self.setPropertyStringAsync(handle, "sub-color", normalized.colorHex)
+            }
+            if prev == nil || abs(normalized.scale - (prev?.scale ?? 0)) > 0.001 {
+                self.setPropertyDoubleAsync(handle, "sub-scale", normalized.scale)
+            }
+            if prev == nil || normalized.isBold != prev?.isBold {
+                self.setPropertyFlagAsync(handle, "sub-bold", normalized.isBold)
+            }
+            if prev == nil || normalized.hasBackgroundBox != prev?.hasBackgroundBox {
+                self.setPropertyStringAsync(handle, "sub-back-color", normalized.hasBackgroundBox ? "#80000000" : "#00000000")
+            }
+            if prev == nil || normalized.overrideASSStyles != prev?.overrideASSStyles {
+                self.setPropertyStringAsync(handle, "sub-ass-override", normalized.overrideASSStyles ? "force" : "no")
+            }
+            self.appliedSubtitleStyle = normalized
+        }
     }
 
     func tracks() -> [MediaTrack] {
@@ -882,6 +922,7 @@ final class MPVEngine: PlayerEngine {
 
         self.mpvHandle = handle
         self.appliedVideoFilters = VideoFilterSettings()
+        self.appliedSubtitleStyle = nil
         telemetry.vo = renderer.rawValue
 
         // Observe playback & telemetry properties

@@ -125,6 +125,21 @@ struct VideoFilterSettings: Equatable {
     }
 }
 
+struct SubtitleStyleSettings: Codable, Equatable {
+    var fontName: String = ""                 // "" = default system sans-serif
+    var colorHex: String = "#FFFFFFFF"        // #AARRGGBB
+    var scale: Double = 1.0                   // 0.6...1.8
+    var isBold: Bool = false
+    var hasBackgroundBox: Bool = false        // false = #00000000, true = #80000000
+    var overrideASSStyles: Bool = false       // false = "no", true = "force"
+
+    static let `default` = SubtitleStyleSettings()
+
+    var isCustom: Bool {
+        self != .default
+    }
+}
+
 struct MediaChapter: Identifiable, Equatable {
     let id: Int
     let title: String
@@ -193,6 +208,7 @@ protocol PlayerEngine: AnyObject {
     func setVolume(_ percent: Double)
     func setVideoFilters(_ filters: VideoFilterSettings)
     func resetVideoFilters()
+    func setSubtitleStyle(_ style: SubtitleStyleSettings)
     func tracks() -> [MediaTrack]
     func chapters() -> [MediaChapter]
     func select(_ track: MediaTrack?, kind: TrackKind)

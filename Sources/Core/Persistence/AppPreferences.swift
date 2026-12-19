@@ -8,6 +8,7 @@ final class AppPreferences: ObservableObject {
     private let brightnessVolKey = "prefs.enableBrightnessVolumeGestures"
     private let autoReopenJetsamKey = "prefs.autoReopenPlayerAfterJetsam"
     private let playerHUDKey = "prefs.showPlayerDiagnosticsHUD"
+    private let subtitleStyleKey = "prefs.subtitleStyle"
 
     @Published var enableBrightnessVolumeGestures: Bool {
         didSet { defaults.set(enableBrightnessVolumeGestures, forKey: brightnessVolKey) }
@@ -21,6 +22,14 @@ final class AppPreferences: ObservableObject {
         didSet { defaults.set(showPlayerDiagnosticsHUD, forKey: playerHUDKey) }
     }
 
+    @Published var subtitleStyle: SubtitleStyleSettings {
+        didSet {
+            if let data = try? JSONEncoder().encode(subtitleStyle) {
+                defaults.set(data, forKey: subtitleStyleKey)
+            }
+        }
+    }
+
     private init() {
         if defaults.object(forKey: brightnessVolKey) == nil {
             self.enableBrightnessVolumeGestures = true
@@ -29,6 +38,12 @@ final class AppPreferences: ObservableObject {
         }
         self.autoReopenPlayerAfterJetsam = defaults.bool(forKey: autoReopenJetsamKey)
         self.showPlayerDiagnosticsHUD = defaults.bool(forKey: playerHUDKey)
+        if let data = defaults.data(forKey: subtitleStyleKey),
+           let decoded = try? JSONDecoder().decode(SubtitleStyleSettings.self, from: data) {
+            self.subtitleStyle = decoded
+        } else {
+            self.subtitleStyle = .default
+        }
     }
 
     static func decodeDisplayName(_ name: String) -> String {
