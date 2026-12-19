@@ -1,11 +1,12 @@
 import UIKit
 
-/// VLC-inspired translucent dark options sheet with 3 focused sub-panels:
-/// Video Filters (5 real-time libmpv sliders), Sleep Timer (Hours/Minutes picker), and Chapters.
+/// VLC-inspired translucent dark options sheet with 4 focused sub-panels:
+/// Video Filters (5 real-time libmpv sliders), Subtitle Style, Sleep Timer, and Chapters.
 final class PlayerOptionsSheetViewController: UIViewController {
     enum Page {
         case mainMenu
         case videoFilters
+        case subtitleStyle
         case sleepTimer
         case chapters
     }
@@ -13,7 +14,27 @@ final class PlayerOptionsSheetViewController: UIViewController {
     private static let amberColor = UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
     private static let panelBackground = UIColor(red: 22.0 / 255.0, green: 22.0 / 255.0, blue: 25.0 / 255.0, alpha: 0.96)
 
+    private static let subtitleColorPresets: [(hex: String, name: String, color: UIColor)] = [
+        ("#FFFFFFFF", "Putih", .white),
+        ("#FFFACC15", "Kuning", UIColor(red: 250.0 / 255.0, green: 204.0 / 255.0, blue: 21.0 / 255.0, alpha: 1.0)),
+        ("#FF38BDF8", "Cyan", UIColor(red: 56.0 / 255.0, green: 189.0 / 255.0, blue: 248.0 / 255.0, alpha: 1.0)),
+        ("#FF4ADE80", "Hijau", UIColor(red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0, alpha: 1.0)),
+        ("#FFF59E0B", "Oranye", UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)),
+        ("#FFF472B6", "Pink", UIColor(red: 244.0 / 255.0, green: 114.0 / 255.0, blue: 182.0 / 255.0, alpha: 1.0))
+    ]
+
+    private static let subtitleFontPresets: [(label: String, fontName: String)] = [
+        ("Default", ""),
+        ("Helvetica Neue", "Helvetica Neue"),
+        ("Avenir Next", "Avenir Next"),
+        ("Arial", "Arial"),
+        ("Georgia", "Georgia"),
+        ("Trebuchet MS", "Trebuchet MS"),
+        ("Courier New", "Courier New")
+    ]
+
     var onFiltersChanged: ((VideoFilterSettings) -> Void)?
+    var onSubtitleStyleChanged: ((SubtitleStyleSettings) -> Void)?
     var onSetSleepTimer: ((TimeInterval) -> Void)?
     var onCancelSleepTimer: (() -> Void)?
     var onSelectChapter: ((MediaChapter) -> Void)?
@@ -21,6 +42,7 @@ final class PlayerOptionsSheetViewController: UIViewController {
 
     private var currentPage: Page
     private var filters: VideoFilterSettings
+    private var subtitleStyle: SubtitleStyleSettings
     private let chapters: [MediaChapter]
     private let currentChapterIndex: Int
     private let sleepTimerRemainingProvider: () -> TimeInterval?
@@ -35,6 +57,13 @@ final class PlayerOptionsSheetViewController: UIViewController {
     private let contentContainer = UIView()
 
     private var filterSliders: [(label: UILabel, slider: UISlider, valueLabel: UILabel, key: WritableKeyPath<VideoFilterSettings, Int>)] = []
+    private var subtitleColorButtons: [(hex: String, button: UIButton)] = []
+    private var subtitleFontButtons: [(fontName: String, button: UIButton)] = []
+    private var subtitleScaleSlider: UISlider?
+    private var subtitleScaleValueLabel: UILabel?
+    private var subtitleBoldSwitch: UISwitch?
+    private var subtitleBoxSwitch: UISwitch?
+    private var subtitleOverrideASSSwitch: UISwitch?
     private var sleepPicker: UIPickerView?
     private var sleepSetButton: UIButton?
     private var sleepStatusLabel: UILabel?
@@ -42,17 +71,19 @@ final class PlayerOptionsSheetViewController: UIViewController {
     private var selectedHours: Int = 0
     private var selectedMinutes: Int = 30
     private var chaptersTableView: UITableView?
-    private var mainMenuBadges: (filter: UILabel, sleep: UILabel, chapter: UILabel)?
+    private var mainMenuBadges: (filter: UILabel, subtitle: UILabel, sleep: UILabel, chapter: UILabel)?
 
     init(
         initialPage: Page = .mainMenu,
         filters: VideoFilterSettings,
+        subtitleStyle: SubtitleStyleSettings,
         chapters: [MediaChapter],
         currentChapterIndex: Int,
         sleepTimerRemainingProvider: @escaping () -> TimeInterval?
     ) {
         self.currentPage = initialPage
         self.filters = filters
+        self.subtitleStyle = subtitleStyle
         self.chapters = chapters
         self.currentChapterIndex = currentChapterIndex
         self.sleepTimerRemainingProvider = sleepTimerRemainingProvider
@@ -122,7 +153,7 @@ final class PlayerOptionsSheetViewController: UIViewController {
         headerResetButton.setTitle("Reset", for: .normal)
         headerResetButton.setTitleColor(Self.amberColor, for: .normal)
         headerResetButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        headerResetButton.addTarget(self, action: #selector(handleResetFiltersTapped), for: .touchUpInside)
+        headerResetButton.addTarget(self, action: #selector(handleHeaderResetTapped), for: .touchUpInside)
 
         let closeCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
         headerCloseButton.translatesAutoresizingMaskIntoConstraints = false
@@ -186,6 +217,13 @@ final class PlayerOptionsSheetViewController: UIViewController {
         currentPage = page
         contentContainer.subviews.forEach { $0.removeFromSuperview() }
         filterSliders.removeAll()
+        subtitleColorButtons.removeAll()
+        subtitleFontButtons.removeAll()
+        subtitleScaleSlider = nil
+        subtitleScaleValueLabel = nil
+        subtitleBoldSwitch = nil
+        subtitleBoxSwitch = nil
+        subtitleOverrideASSSwitch = nil
         sleepPicker = nil
         sleepSetButton = nil
         sleepStatusLabel = nil
@@ -194,12 +232,13 @@ final class PlayerOptionsSheetViewController: UIViewController {
         mainMenuBadges = nil
 
         let isSubPage = (page != .mainMenu)
+        let usesLightBackdrop = (page == .videoFilters || page == .subtitleStyle)
         headerBackButton.isHidden = !isSubPage
-        headerResetButton.isHidden = (page != .videoFilters)
+        headerResetButton.isHidden = !usesLightBackdrop
         headerTitleLeadingConstraint.constant = isSubPage ? 44 : 18
 
         UIView.animate(withDuration: animated ? 0.18 : 0.0) {
-            self.backdropView.backgroundColor = UIColor.black.withAlphaComponent(page == .videoFilters ? 0.08 : 0.32)
+            self.backdropView.backgroundColor = UIColor.black.withAlphaComponent(usesLightBackdrop ? 0.08 : 0.32)
         }
 
         switch page {
@@ -209,6 +248,9 @@ final class PlayerOptionsSheetViewController: UIViewController {
         case .videoFilters:
             headerTitleLabel.text = "Filter Video"
             buildVideoFiltersPage()
+        case .subtitleStyle:
+            headerTitleLabel.text = "Gaya Subtitle"
+            buildSubtitleStylePage()
         case .sleepTimer:
             headerTitleLabel.text = "Pengatur Waktu Tidur"
             buildSleepTimerPage()
@@ -218,7 +260,7 @@ final class PlayerOptionsSheetViewController: UIViewController {
         }
     }
 
-    // MARK: - 1. Main Menu (3 Focused Items)
+    // MARK: - 1. Main Menu (4 Focused Items)
 
     private func buildMainMenu() {
         let stack = UIStackView()
@@ -232,6 +274,11 @@ final class PlayerOptionsSheetViewController: UIViewController {
             title: "Filter Video",
             action: #selector(handleOpenFilters)
         )
+        let (subtitleRow, subtitleBadge) = makeMenuRow(
+            icon: "textformat",
+            title: "Gaya Subtitle",
+            action: #selector(handleOpenSubtitleStyle)
+        )
         let (sleepRow, sleepBadge) = makeMenuRow(
             icon: "moon.zzz.fill",
             title: "Pengatur Waktu Tidur",
@@ -243,10 +290,11 @@ final class PlayerOptionsSheetViewController: UIViewController {
             action: #selector(handleOpenChapters)
         )
 
-        mainMenuBadges = (filterBadge, sleepBadge, chapterBadge)
+        mainMenuBadges = (filterBadge, subtitleBadge, sleepBadge, chapterBadge)
         refreshMainMenuBadges()
 
         stack.addArrangedSubview(filterRow)
+        stack.addArrangedSubview(subtitleRow)
         stack.addArrangedSubview(sleepRow)
         stack.addArrangedSubview(chapterRow)
 
@@ -265,6 +313,14 @@ final class PlayerOptionsSheetViewController: UIViewController {
             badges.filter.textColor = Self.amberColor
         } else {
             badges.filter.text = ""
+        }
+
+        if subtitleStyle.isCustom {
+            badges.subtitle.text = "Kustom"
+            badges.subtitle.textColor = Self.amberColor
+        } else {
+            badges.subtitle.text = "Bawaan"
+            badges.subtitle.textColor = UIColor.white.withAlphaComponent(0.55)
         }
 
         if let remaining = sleepTimerRemainingProvider(), remaining > 0 {
@@ -435,7 +491,241 @@ final class PlayerOptionsSheetViewController: UIViewController {
         ])
     }
 
-    // MARK: - 3. Sleep Timer Sub-Panel
+    // MARK: - 3. Subtitle Style Sub-Panel (Real-time libmpv Subtitle Styling)
+
+    private func buildSubtitleStylePage() {
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = true
+        contentContainer.addSubview(scroll)
+
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 14
+        scroll.addSubview(stack)
+
+        // Color swatches row
+        let colorTitle = makeSectionTitle("Warna Teks")
+        let colorRow = UIStackView()
+        colorRow.axis = .horizontal
+        colorRow.spacing = 12
+        colorRow.alignment = .center
+        colorRow.distribution = .fill
+
+        let checkCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        for (idx, preset) in Self.subtitleColorPresets.enumerated() {
+            let btn = UIButton(type: .custom)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.backgroundColor = preset.color
+            btn.layer.cornerRadius = 16
+            btn.tintColor = .black
+            btn.setImage(UIImage(systemName: "checkmark", withConfiguration: checkCfg), for: .selected)
+            btn.setImage(nil, for: .normal)
+            btn.tag = idx
+            btn.accessibilityLabel = preset.name
+            btn.addTarget(self, action: #selector(handleSubtitleColorTapped(_:)), for: .touchUpInside)
+            btn.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            subtitleColorButtons.append((preset.hex, btn))
+            colorRow.addArrangedSubview(btn)
+        }
+        colorRow.addArrangedSubview(UIView())
+
+        let colorSection = UIStackView(arrangedSubviews: [colorTitle, colorRow])
+        colorSection.axis = .vertical
+        colorSection.spacing = 8
+        stack.addArrangedSubview(colorSection)
+
+        // Font chips horizontal scroll row
+        let fontTitle = makeSectionTitle("Jenis Font")
+        let fontScroll = UIScrollView()
+        fontScroll.translatesAutoresizingMaskIntoConstraints = false
+        fontScroll.showsHorizontalScrollIndicator = false
+        let fontStack = UIStackView()
+        fontStack.translatesAutoresizingMaskIntoConstraints = false
+        fontStack.axis = .horizontal
+        fontStack.spacing = 8
+        fontScroll.addSubview(fontStack)
+
+        for (idx, preset) in Self.subtitleFontPresets.enumerated() {
+            let chip = UIButton(type: .system)
+            chip.setTitle(preset.label, for: .normal)
+            let previewFont = preset.fontName.isEmpty
+                ? UIFont.systemFont(ofSize: 13, weight: .medium)
+                : (UIFont(name: preset.fontName, size: 13) ?? .systemFont(ofSize: 13, weight: .medium))
+            chip.titleLabel?.font = previewFont
+            chip.contentEdgeInsets = UIEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
+            chip.layer.cornerRadius = 10
+            chip.layer.borderWidth = 1.2
+            chip.tag = idx
+            chip.addTarget(self, action: #selector(handleSubtitleFontTapped(_:)), for: .touchUpInside)
+            subtitleFontButtons.append((preset.fontName, chip))
+            fontStack.addArrangedSubview(chip)
+        }
+
+        NSLayoutConstraint.activate([
+            fontStack.topAnchor.constraint(equalTo: fontScroll.contentLayoutGuide.topAnchor),
+            fontStack.bottomAnchor.constraint(equalTo: fontScroll.contentLayoutGuide.bottomAnchor),
+            fontStack.leadingAnchor.constraint(equalTo: fontScroll.contentLayoutGuide.leadingAnchor),
+            fontStack.trailingAnchor.constraint(equalTo: fontScroll.contentLayoutGuide.trailingAnchor),
+            fontScroll.heightAnchor.constraint(equalTo: fontStack.heightAnchor)
+        ])
+
+        let fontSection = UIStackView(arrangedSubviews: [fontTitle, fontScroll])
+        fontSection.axis = .vertical
+        fontSection.spacing = 8
+        stack.addArrangedSubview(fontSection)
+
+        // Size slider (60% - 180%)
+        let scaleTitle = makeSectionTitle("Ukuran Teks")
+        let scaleValueLbl = UILabel()
+        scaleValueLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+        scaleValueLbl.textAlignment = .right
+        subtitleScaleValueLabel = scaleValueLbl
+
+        let scaleHeader = UIStackView(arrangedSubviews: [scaleTitle, scaleValueLbl])
+        scaleHeader.axis = .horizontal
+        scaleHeader.alignment = .center
+
+        let scaleSlider = UISlider()
+        scaleSlider.minimumValue = 0.60
+        scaleSlider.maximumValue = 1.80
+        scaleSlider.minimumTrackTintColor = Self.amberColor
+        scaleSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.24)
+        scaleSlider.thumbTintColor = Self.amberColor
+        scaleSlider.addTarget(self, action: #selector(handleSubtitleScaleChanged(_:)), for: .valueChanged)
+        subtitleScaleSlider = scaleSlider
+
+        let scaleSection = UIStackView(arrangedSubviews: [scaleHeader, scaleSlider])
+        scaleSection.axis = .vertical
+        scaleSection.spacing = 4
+        stack.addArrangedSubview(scaleSection)
+
+        // Toggles
+        let (boldRow, boldToggle) = makeSwitchRow(
+            title: "Tebal (Bold)",
+            subtitle: nil,
+            action: #selector(handleSubtitleBoldChanged(_:))
+        )
+        subtitleBoldSwitch = boldToggle
+        stack.addArrangedSubview(boldRow)
+
+        let (boxRow, boxToggle) = makeSwitchRow(
+            title: "Latar Kotak Gelap",
+            subtitle: nil,
+            action: #selector(handleSubtitleBoxChanged(_:))
+        )
+        subtitleBoxSwitch = boxToggle
+        stack.addArrangedSubview(boxRow)
+
+        let (assRow, assToggle) = makeSwitchRow(
+            title: "Timpa Gaya .ass (Anime MKV)",
+            subtitle: "Aktifkan agar font & warna juga menimpa subtitle .ass",
+            action: #selector(handleSubtitleOverrideASSChanged(_:))
+        )
+        subtitleOverrideASSSwitch = assToggle
+        stack.addArrangedSubview(assRow)
+
+        let scrollHeight = scroll.heightAnchor.constraint(equalTo: stack.heightAnchor, constant: 26)
+        scrollHeight.priority = .defaultLow
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            scrollHeight,
+
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16)
+        ])
+
+        refreshSubtitleStyleUI(animated: false)
+    }
+
+    private func makeSectionTitle(_ text: String) -> UILabel {
+        let lbl = UILabel()
+        lbl.text = text
+        lbl.textColor = .white
+        lbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        return lbl
+    }
+
+    private func makeSwitchRow(title: String, subtitle: String?, action: Selector) -> (UIView, UISwitch) {
+        let titleLbl = UILabel()
+        titleLbl.text = title
+        titleLbl.textColor = .white
+        titleLbl.font = .systemFont(ofSize: 13.5, weight: .semibold)
+
+        let textStack = UIStackView(arrangedSubviews: [titleLbl])
+        textStack.axis = .vertical
+        textStack.spacing = 2
+        if let subtitle = subtitle {
+            let subLbl = UILabel()
+            subLbl.text = subtitle
+            subLbl.textColor = UIColor.white.withAlphaComponent(0.55)
+            subLbl.font = .systemFont(ofSize: 11, weight: .regular)
+            subLbl.numberOfLines = 2
+            textStack.addArrangedSubview(subLbl)
+        }
+
+        let toggle = UISwitch()
+        toggle.onTintColor = Self.amberColor
+        toggle.addTarget(self, action: action, for: .valueChanged)
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+
+        let row = UIStackView(arrangedSubviews: [textStack, toggle])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 12
+        return (row, toggle)
+    }
+
+    private func refreshSubtitleStyleUI(animated: Bool) {
+        let activeHex = subtitleStyle.colorHex.uppercased()
+        for item in subtitleColorButtons {
+            let selected = (item.hex.uppercased() == activeHex)
+            item.button.isSelected = selected
+            if selected {
+                item.button.layer.borderWidth = 2.5
+                item.button.layer.borderColor = (item.hex.uppercased() == "#FFFFFFFF")
+                    ? Self.amberColor.cgColor
+                    : UIColor.white.cgColor
+            } else {
+                item.button.layer.borderWidth = 1.0
+                item.button.layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
+            }
+        }
+
+        for item in subtitleFontButtons {
+            let selected = (item.fontName == subtitleStyle.fontName)
+            if selected {
+                item.button.backgroundColor = Self.amberColor.withAlphaComponent(0.20)
+                item.button.layer.borderColor = Self.amberColor.cgColor
+                item.button.setTitleColor(Self.amberColor, for: .normal)
+            } else {
+                item.button.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+                item.button.layer.borderColor = UIColor.clear.cgColor
+                item.button.setTitleColor(.white, for: .normal)
+            }
+        }
+
+        let pct = Int((subtitleStyle.scale * 100.0).rounded())
+        subtitleScaleSlider?.setValue(Float(subtitleStyle.scale), animated: animated)
+        subtitleScaleValueLabel?.text = "\(pct)%"
+        subtitleScaleValueLabel?.textColor = abs(subtitleStyle.scale - 1.0) < 0.01
+            ? UIColor.white.withAlphaComponent(0.65)
+            : Self.amberColor
+
+        subtitleBoldSwitch?.setOn(subtitleStyle.isBold, animated: animated)
+        subtitleBoxSwitch?.setOn(subtitleStyle.hasBackgroundBox, animated: animated)
+        subtitleOverrideASSSwitch?.setOn(subtitleStyle.overrideASSStyles, animated: animated)
+    }
+
+    // MARK: - 4. Sleep Timer Sub-Panel
 
     private func buildSleepTimerPage() {
         let container = UIStackView()
@@ -581,12 +871,73 @@ final class PlayerOptionsSheetViewController: UIViewController {
         renderPage(.videoFilters, animated: true)
     }
 
+    @objc private func handleOpenSubtitleStyle() {
+        renderPage(.subtitleStyle, animated: true)
+    }
+
     @objc private func handleOpenSleepTimer() {
         renderPage(.sleepTimer, animated: true)
     }
 
     @objc private func handleOpenChapters() {
         renderPage(.chapters, animated: true)
+    }
+
+    @objc private func handleHeaderResetTapped() {
+        switch currentPage {
+        case .videoFilters:
+            handleResetFiltersTapped()
+        case .subtitleStyle:
+            subtitleStyle = .default
+            refreshSubtitleStyleUI(animated: true)
+            onSubtitleStyleChanged?(subtitleStyle)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleSubtitleColorTapped(_ sender: UIButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < Self.subtitleColorPresets.count else { return }
+        subtitleStyle.colorHex = Self.subtitleColorPresets[idx].hex
+        refreshSubtitleStyleUI(animated: false)
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitleFontTapped(_ sender: UIButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < Self.subtitleFontPresets.count else { return }
+        subtitleStyle.fontName = Self.subtitleFontPresets[idx].fontName
+        refreshSubtitleStyleUI(animated: false)
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitleScaleChanged(_ sender: UISlider) {
+        let stepped = max(0.60, min(1.80, (Double(sender.value) * 20.0).rounded() / 20.0))
+        sender.setValue(Float(stepped), animated: false)
+        guard abs(stepped - subtitleStyle.scale) > 0.001 else { return }
+        subtitleStyle.scale = stepped
+        let pct = Int((stepped * 100.0).rounded())
+        subtitleScaleValueLabel?.text = "\(pct)%"
+        subtitleScaleValueLabel?.textColor = abs(stepped - 1.0) < 0.01
+            ? UIColor.white.withAlphaComponent(0.65)
+            : Self.amberColor
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitleBoldChanged(_ sender: UISwitch) {
+        subtitleStyle.isBold = sender.isOn
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitleBoxChanged(_ sender: UISwitch) {
+        subtitleStyle.hasBackgroundBox = sender.isOn
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitleOverrideASSChanged(_ sender: UISwitch) {
+        subtitleStyle.overrideASSStyles = sender.isOn
+        onSubtitleStyleChanged?(subtitleStyle)
     }
 
     @objc private func handleFilterSliderChanged(_ sender: UISlider) {

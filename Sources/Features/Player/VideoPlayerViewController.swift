@@ -97,6 +97,7 @@ final class VideoPlayerViewController: UIViewController {
     private var isFillMode = false
     private var playbackSpeed: Double = 1.0
     private var videoFilters = VideoFilterSettings()
+    private var subtitleStyle: SubtitleStyleSettings = AppPreferences.shared.subtitleStyle
     private var currentChapters: [MediaChapter] = []
     private var currentChapterIndex: Int = -1
     private var sleepTimerEndDate: Date?
@@ -1155,6 +1156,7 @@ final class VideoPlayerViewController: UIViewController {
         engine.setFill(isFillMode)
         engine.setVolume(volumeBoostPercent)
         engine.setVideoFilters(videoFilters)
+        engine.setSubtitleStyle(subtitleStyle)
         syncEngineUIState()
     }
 
@@ -1900,6 +1902,7 @@ final class VideoPlayerViewController: UIViewController {
         engine?.setFill(isFillMode)
         engine?.setVolume(volumeBoostPercent)
         engine?.setVideoFilters(videoFilters)
+        engine?.setSubtitleStyle(subtitleStyle)
     }
 
     private func clampPan(for size: CGSize) {
@@ -2085,6 +2088,7 @@ final class VideoPlayerViewController: UIViewController {
         let sheet = PlayerOptionsSheetViewController(
             initialPage: initialPage,
             filters: videoFilters,
+            subtitleStyle: subtitleStyle,
             chapters: currentChapters,
             currentChapterIndex: currentChapterIndex,
             sleepTimerRemainingProvider: { [weak self] in
@@ -2098,6 +2102,12 @@ final class VideoPlayerViewController: UIViewController {
             self.videoFilters = updated
             self.engine?.setVideoFilters(updated)
             self.updateActiveFilterIndicator()
+        }
+        sheet.onSubtitleStyleChanged = { [weak self] updated in
+            guard let self = self else { return }
+            self.subtitleStyle = updated
+            AppPreferences.shared.subtitleStyle = updated
+            self.engine?.setSubtitleStyle(updated)
         }
         sheet.onSetSleepTimer = { [weak self] duration in
             self?.startSleepTimer(duration: duration)

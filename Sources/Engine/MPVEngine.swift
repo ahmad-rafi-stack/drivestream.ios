@@ -279,6 +279,7 @@ final class MPVEngine: PlayerEngine {
                 self.setPropertyFlagAsync(handle, "sub-bold", normalized.isBold)
             }
             if prev == nil || normalized.hasBackgroundBox != prev?.hasBackgroundBox {
+                self.setPropertyStringAsync(handle, "sub-border-style", normalized.hasBackgroundBox ? "background-box" : "outline-and-shadow")
                 self.setPropertyStringAsync(handle, "sub-back-color", normalized.hasBackgroundBox ? "#80000000" : "#00000000")
             }
             if prev == nil || normalized.overrideASSStyles != prev?.overrideASSStyles {
