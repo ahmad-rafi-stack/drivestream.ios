@@ -57,10 +57,15 @@ final class PlayerOptionsSheetViewController: UIViewController {
     private let contentContainer = UIView()
 
     private var filterSliders: [(label: UILabel, slider: UISlider, valueLabel: UILabel, key: WritableKeyPath<VideoFilterSettings, Int>)] = []
+    private var subtitlePreviewBox: UIView?
+    private var subtitlePreviewLabel: UILabel?
     private var subtitleColorButtons: [(hex: String, button: UIButton)] = []
     private var subtitleFontButtons: [(fontName: String, button: UIButton)] = []
+    private var subtitleEdgeButtons: [(style: SubtitleEdgeStyle, button: UIButton)] = []
     private var subtitleScaleSlider: UISlider?
     private var subtitleScaleValueLabel: UILabel?
+    private var subtitlePosSlider: UISlider?
+    private var subtitlePosValueLabel: UILabel?
     private var subtitleBoldSwitch: UISwitch?
     private var subtitleBoxSwitch: UISwitch?
     private var subtitleOverrideASSSwitch: UISwitch?
@@ -217,10 +222,15 @@ final class PlayerOptionsSheetViewController: UIViewController {
         currentPage = page
         contentContainer.subviews.forEach { $0.removeFromSuperview() }
         filterSliders.removeAll()
+        subtitlePreviewBox = nil
+        subtitlePreviewLabel = nil
         subtitleColorButtons.removeAll()
         subtitleFontButtons.removeAll()
+        subtitleEdgeButtons.removeAll()
         subtitleScaleSlider = nil
         subtitleScaleValueLabel = nil
+        subtitlePosSlider = nil
+        subtitlePosValueLabel = nil
         subtitleBoldSwitch = nil
         subtitleBoxSwitch = nil
         subtitleOverrideASSSwitch = nil
@@ -505,6 +515,45 @@ final class PlayerOptionsSheetViewController: UIViewController {
         stack.spacing = 14
         scroll.addSubview(stack)
 
+        // Live preview banner (updates font, color, edge style, scale, bold, and box immediately)
+        let previewContainer = UIView()
+        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewContainer.backgroundColor = UIColor(white: 0.24, alpha: 0.85)
+        previewContainer.layer.cornerRadius = 12
+        previewContainer.layer.borderWidth = 0.6
+        previewContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        previewContainer.clipsToBounds = true
+        previewContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 58).isActive = true
+
+        let previewBox = UIView()
+        previewBox.translatesAutoresizingMaskIntoConstraints = false
+        previewBox.layer.cornerRadius = 6
+        previewBox.clipsToBounds = true
+        previewContainer.addSubview(previewBox)
+        subtitlePreviewBox = previewBox
+
+        let previewLbl = UILabel()
+        previewLbl.translatesAutoresizingMaskIntoConstraints = false
+        previewLbl.textAlignment = .center
+        previewLbl.numberOfLines = 2
+        previewBox.addSubview(previewLbl)
+        subtitlePreviewLabel = previewLbl
+
+        NSLayoutConstraint.activate([
+            previewBox.centerXAnchor.constraint(equalTo: previewContainer.centerXAnchor),
+            previewBox.centerYAnchor.constraint(equalTo: previewContainer.centerYAnchor),
+            previewBox.topAnchor.constraint(greaterThanOrEqualTo: previewContainer.topAnchor, constant: 8),
+            previewBox.bottomAnchor.constraint(lessThanOrEqualTo: previewContainer.bottomAnchor, constant: -8),
+            previewBox.leadingAnchor.constraint(greaterThanOrEqualTo: previewContainer.leadingAnchor, constant: 12),
+            previewBox.trailingAnchor.constraint(lessThanOrEqualTo: previewContainer.trailingAnchor, constant: -12),
+
+            previewLbl.topAnchor.constraint(equalTo: previewBox.topAnchor, constant: 4),
+            previewLbl.bottomAnchor.constraint(equalTo: previewBox.bottomAnchor, constant: -4),
+            previewLbl.leadingAnchor.constraint(equalTo: previewBox.leadingAnchor, constant: 10),
+            previewLbl.trailingAnchor.constraint(equalTo: previewBox.trailingAnchor, constant: -10)
+        ])
+        stack.addArrangedSubview(previewContainer)
+
         // Color swatches row
         let colorTitle = makeSectionTitle("Warna Teks")
         let colorRow = UIStackView()
@@ -577,6 +626,43 @@ final class PlayerOptionsSheetViewController: UIViewController {
         fontSection.spacing = 8
         stack.addArrangedSubview(fontSection)
 
+        // Edge style presets row
+        let edgeTitle = makeSectionTitle("Gaya Tepi")
+        let edgeScroll = UIScrollView()
+        edgeScroll.translatesAutoresizingMaskIntoConstraints = false
+        edgeScroll.showsHorizontalScrollIndicator = false
+        let edgeStack = UIStackView()
+        edgeStack.translatesAutoresizingMaskIntoConstraints = false
+        edgeStack.axis = .horizontal
+        edgeStack.spacing = 8
+        edgeScroll.addSubview(edgeStack)
+
+        for (idx, style) in SubtitleEdgeStyle.allCases.enumerated() {
+            let chip = UIButton(type: .system)
+            chip.setTitle(style.label, for: .normal)
+            chip.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+            chip.contentEdgeInsets = UIEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
+            chip.layer.cornerRadius = 10
+            chip.layer.borderWidth = 1.2
+            chip.tag = idx
+            chip.addTarget(self, action: #selector(handleSubtitleEdgeTapped(_:)), for: .touchUpInside)
+            subtitleEdgeButtons.append((style, chip))
+            edgeStack.addArrangedSubview(chip)
+        }
+
+        NSLayoutConstraint.activate([
+            edgeStack.topAnchor.constraint(equalTo: edgeScroll.contentLayoutGuide.topAnchor),
+            edgeStack.bottomAnchor.constraint(equalTo: edgeScroll.contentLayoutGuide.bottomAnchor),
+            edgeStack.leadingAnchor.constraint(equalTo: edgeScroll.contentLayoutGuide.leadingAnchor),
+            edgeStack.trailingAnchor.constraint(equalTo: edgeScroll.contentLayoutGuide.trailingAnchor),
+            edgeScroll.heightAnchor.constraint(equalTo: edgeStack.heightAnchor)
+        ])
+
+        let edgeSection = UIStackView(arrangedSubviews: [edgeTitle, edgeScroll])
+        edgeSection.axis = .vertical
+        edgeSection.spacing = 8
+        stack.addArrangedSubview(edgeSection)
+
         // Size slider (60% - 180%)
         let scaleTitle = makeSectionTitle("Ukuran Teks")
         let scaleValueLbl = UILabel()
@@ -601,6 +687,31 @@ final class PlayerOptionsSheetViewController: UIViewController {
         scaleSection.axis = .vertical
         scaleSection.spacing = 4
         stack.addArrangedSubview(scaleSection)
+
+        // Vertical position slider (raises subtitle 0% - 20% from bottom edge)
+        let posTitle = makeSectionTitle("Posisi dari Bawah")
+        let posValueLbl = UILabel()
+        posValueLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+        posValueLbl.textAlignment = .right
+        subtitlePosValueLabel = posValueLbl
+
+        let posHeader = UIStackView(arrangedSubviews: [posTitle, posValueLbl])
+        posHeader.axis = .horizontal
+        posHeader.alignment = .center
+
+        let posSlider = UISlider()
+        posSlider.minimumValue = 0
+        posSlider.maximumValue = 20
+        posSlider.minimumTrackTintColor = Self.amberColor
+        posSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.24)
+        posSlider.thumbTintColor = Self.amberColor
+        posSlider.addTarget(self, action: #selector(handleSubtitlePosChanged(_:)), for: .valueChanged)
+        subtitlePosSlider = posSlider
+
+        let posSection = UIStackView(arrangedSubviews: [posHeader, posSlider])
+        posSection.axis = .vertical
+        posSection.spacing = 4
+        stack.addArrangedSubview(posSection)
 
         // Toggles
         let (boldRow, boldToggle) = makeSwitchRow(
@@ -713,6 +824,19 @@ final class PlayerOptionsSheetViewController: UIViewController {
             }
         }
 
+        for item in subtitleEdgeButtons {
+            let selected = (item.style == subtitleStyle.edgeStyle)
+            if selected {
+                item.button.backgroundColor = Self.amberColor.withAlphaComponent(0.20)
+                item.button.layer.borderColor = Self.amberColor.cgColor
+                item.button.setTitleColor(Self.amberColor, for: .normal)
+            } else {
+                item.button.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+                item.button.layer.borderColor = UIColor.clear.cgColor
+                item.button.setTitleColor(.white, for: .normal)
+            }
+        }
+
         let pct = Int((subtitleStyle.scale * 100.0).rounded())
         subtitleScaleSlider?.setValue(Float(subtitleStyle.scale), animated: animated)
         subtitleScaleValueLabel?.text = "\(pct)%"
@@ -720,9 +844,80 @@ final class PlayerOptionsSheetViewController: UIViewController {
             ? UIColor.white.withAlphaComponent(0.65)
             : Self.amberColor
 
+        let offset = max(0, min(20, subtitleStyle.bottomOffset))
+        subtitlePosSlider?.setValue(Float(offset), animated: animated)
+        subtitlePosValueLabel?.text = offset == 0 ? "Bawah" : "+\(offset)%"
+        subtitlePosValueLabel?.textColor = offset == 0
+            ? UIColor.white.withAlphaComponent(0.65)
+            : Self.amberColor
+
         subtitleBoldSwitch?.setOn(subtitleStyle.isBold, animated: animated)
         subtitleBoxSwitch?.setOn(subtitleStyle.hasBackgroundBox, animated: animated)
         subtitleOverrideASSSwitch?.setOn(subtitleStyle.overrideASSStyles, animated: animated)
+
+        updateSubtitlePreview()
+    }
+
+    private func makePreviewFont(fontName: String, size: CGFloat, isBold: Bool) -> UIFont {
+        if fontName.isEmpty {
+            return .systemFont(ofSize: size, weight: isBold ? .bold : .medium)
+        }
+        let base = UIFont(name: fontName, size: size) ?? .systemFont(ofSize: size, weight: isBold ? .bold : .medium)
+        if isBold, let boldDescriptor = base.fontDescriptor.withSymbolicTraits(.traitBold) {
+            return UIFont(descriptor: boldDescriptor, size: size)
+        }
+        return base
+    }
+
+    private func updateSubtitlePreview() {
+        guard let previewLbl = subtitlePreviewLabel, let previewBox = subtitlePreviewBox else { return }
+        let colorHex = subtitleStyle.colorHex.uppercased()
+        let textColor = Self.subtitleColorPresets.first(where: { $0.hex.uppercased() == colorHex })?.color ?? .white
+        let fontSize = max(10.0, min(22.0, 14.0 * CGFloat(subtitleStyle.scale)))
+        let font = makePreviewFont(fontName: subtitleStyle.fontName, size: fontSize, isBold: subtitleStyle.isBold)
+
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor
+        ]
+
+        if subtitleStyle.hasBackgroundBox {
+            previewBox.backgroundColor = UIColor.black.withAlphaComponent(0.58)
+            switch subtitleStyle.edgeStyle {
+            case .outline, .outlineAndShadow:
+                attrs[.strokeWidth] = -2.8
+                attrs[.strokeColor] = UIColor.black
+            case .dropShadow, .none:
+                break
+            }
+        } else {
+            previewBox.backgroundColor = .clear
+            switch subtitleStyle.edgeStyle {
+            case .outline:
+                attrs[.strokeWidth] = -3.0
+                attrs[.strokeColor] = UIColor.black
+            case .dropShadow:
+                attrs[.strokeWidth] = -0.8
+                attrs[.strokeColor] = UIColor.black.withAlphaComponent(0.55)
+                let shadow = NSShadow()
+                shadow.shadowOffset = CGSize(width: 1.5, height: 1.8)
+                shadow.shadowBlurRadius = 2.0
+                shadow.shadowColor = UIColor.black.withAlphaComponent(0.85)
+                attrs[.shadow] = shadow
+            case .outlineAndShadow:
+                attrs[.strokeWidth] = -2.8
+                attrs[.strokeColor] = UIColor.black
+                let shadow = NSShadow()
+                shadow.shadowOffset = CGSize(width: 1.4, height: 1.6)
+                shadow.shadowBlurRadius = 1.6
+                shadow.shadowColor = UIColor.black.withAlphaComponent(0.80)
+                attrs[.shadow] = shadow
+            case .none:
+                break
+            }
+        }
+
+        previewLbl.attributedText = NSAttributedString(string: "Contoh tampilan subtitle", attributes: attrs)
     }
 
     // MARK: - 4. Sleep Timer Sub-Panel
@@ -912,6 +1107,15 @@ final class PlayerOptionsSheetViewController: UIViewController {
         onSubtitleStyleChanged?(subtitleStyle)
     }
 
+    @objc private func handleSubtitleEdgeTapped(_ sender: UIButton) {
+        let all = SubtitleEdgeStyle.allCases
+        let idx = sender.tag
+        guard idx >= 0 && idx < all.count else { return }
+        subtitleStyle.edgeStyle = all[idx]
+        refreshSubtitleStyleUI(animated: false)
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
     @objc private func handleSubtitleScaleChanged(_ sender: UISlider) {
         let stepped = max(0.60, min(1.80, (Double(sender.value) * 20.0).rounded() / 20.0))
         sender.setValue(Float(stepped), animated: false)
@@ -922,16 +1126,31 @@ final class PlayerOptionsSheetViewController: UIViewController {
         subtitleScaleValueLabel?.textColor = abs(stepped - 1.0) < 0.01
             ? UIColor.white.withAlphaComponent(0.65)
             : Self.amberColor
+        updateSubtitlePreview()
+        onSubtitleStyleChanged?(subtitleStyle)
+    }
+
+    @objc private func handleSubtitlePosChanged(_ sender: UISlider) {
+        let rounded = max(0, min(20, Int(sender.value.rounded())))
+        sender.setValue(Float(rounded), animated: false)
+        guard rounded != subtitleStyle.bottomOffset else { return }
+        subtitleStyle.bottomOffset = rounded
+        subtitlePosValueLabel?.text = rounded == 0 ? "Bawah" : "+\(rounded)%"
+        subtitlePosValueLabel?.textColor = rounded == 0
+            ? UIColor.white.withAlphaComponent(0.65)
+            : Self.amberColor
         onSubtitleStyleChanged?(subtitleStyle)
     }
 
     @objc private func handleSubtitleBoldChanged(_ sender: UISwitch) {
         subtitleStyle.isBold = sender.isOn
+        updateSubtitlePreview()
         onSubtitleStyleChanged?(subtitleStyle)
     }
 
     @objc private func handleSubtitleBoxChanged(_ sender: UISwitch) {
         subtitleStyle.hasBackgroundBox = sender.isOn
+        updateSubtitlePreview()
         onSubtitleStyleChanged?(subtitleStyle)
     }
 

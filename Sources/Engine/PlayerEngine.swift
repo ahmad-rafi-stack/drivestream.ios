@@ -125,18 +125,72 @@ struct VideoFilterSettings: Equatable {
     }
 }
 
+enum SubtitleEdgeStyle: String, Codable, CaseIterable, Equatable {
+    case outline
+    case dropShadow
+    case outlineAndShadow
+    case none
+
+    var label: String {
+        switch self {
+        case .outline:
+            return "Garis Tepi"
+        case .dropShadow:
+            return "Bayangan"
+        case .outlineAndShadow:
+            return "Tepi + Bayangan"
+        case .none:
+            return "Tanpa Tepi"
+        }
+    }
+}
+
 struct SubtitleStyleSettings: Codable, Equatable {
-    var fontName: String = ""                 // "" = default system sans-serif
-    var colorHex: String = "#FFFFFFFF"        // #AARRGGBB
-    var scale: Double = 1.0                   // 0.6...1.8
+    var fontName: String = ""                     // "" = default system sans-serif
+    var colorHex: String = "#FFFFFFFF"            // #AARRGGBB
+    var scale: Double = 1.0                       // 0.6...1.8
     var isBold: Bool = false
-    var hasBackgroundBox: Bool = false        // false = #00000000, true = #80000000
-    var overrideASSStyles: Bool = false       // false = "no", true = "force"
+    var hasBackgroundBox: Bool = false            // false = outline-and-shadow, true = background-box
+    var overrideASSStyles: Bool = false           // false = "no", true = "force"
+    var edgeStyle: SubtitleEdgeStyle = .outline
+    var bottomOffset: Int = 0                     // 0...20 (maps to sub-pos = 100 - bottomOffset)
 
     static let `default` = SubtitleStyleSettings()
 
     var isCustom: Bool {
         self != .default
+    }
+
+    init(
+        fontName: String = "",
+        colorHex: String = "#FFFFFFFF",
+        scale: Double = 1.0,
+        isBold: Bool = false,
+        hasBackgroundBox: Bool = false,
+        overrideASSStyles: Bool = false,
+        edgeStyle: SubtitleEdgeStyle = .outline,
+        bottomOffset: Int = 0
+    ) {
+        self.fontName = fontName
+        self.colorHex = colorHex
+        self.scale = scale
+        self.isBold = isBold
+        self.hasBackgroundBox = hasBackgroundBox
+        self.overrideASSStyles = overrideASSStyles
+        self.edgeStyle = edgeStyle
+        self.bottomOffset = bottomOffset
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? ""
+        self.colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FFFFFFFF"
+        self.scale = try container.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
+        self.isBold = try container.decodeIfPresent(Bool.self, forKey: .isBold) ?? false
+        self.hasBackgroundBox = try container.decodeIfPresent(Bool.self, forKey: .hasBackgroundBox) ?? false
+        self.overrideASSStyles = try container.decodeIfPresent(Bool.self, forKey: .overrideASSStyles) ?? false
+        self.edgeStyle = try container.decodeIfPresent(SubtitleEdgeStyle.self, forKey: .edgeStyle) ?? .outline
+        self.bottomOffset = try container.decodeIfPresent(Int.self, forKey: .bottomOffset) ?? 0
     }
 }
 

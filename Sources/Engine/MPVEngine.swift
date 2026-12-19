@@ -257,7 +257,9 @@ final class MPVEngine: PlayerEngine {
             scale: max(0.6, min(1.8, style.scale.isFinite ? style.scale : 1.0)),
             isBold: style.isBold,
             hasBackgroundBox: style.hasBackgroundBox,
-            overrideASSStyles: style.overrideASSStyles
+            overrideASSStyles: style.overrideASSStyles,
+            edgeStyle: style.edgeStyle,
+            bottomOffset: max(0, min(20, style.bottomOffset))
         )
         commandQueue.async { [weak self] in
             guard let self = self, !self.isShutDown, let handle = self.mpvHandle else { return }
@@ -278,9 +280,48 @@ final class MPVEngine: PlayerEngine {
             if prev == nil || normalized.isBold != prev?.isBold {
                 self.setPropertyFlagAsync(handle, "sub-bold", normalized.isBold)
             }
-            if prev == nil || normalized.hasBackgroundBox != prev?.hasBackgroundBox {
-                self.setPropertyStringAsync(handle, "sub-border-style", normalized.hasBackgroundBox ? "background-box" : "outline-and-shadow")
-                self.setPropertyStringAsync(handle, "sub-back-color", normalized.hasBackgroundBox ? "#80000000" : "#00000000")
+            if prev == nil || normalized.hasBackgroundBox != prev?.hasBackgroundBox || normalized.edgeStyle != prev?.edgeStyle {
+                if normalized.hasBackgroundBox {
+                    self.setPropertyStringAsync(handle, "sub-border-style", "background-box")
+                    self.setPropertyStringAsync(handle, "sub-back-color", "#80000000")
+                    self.setPropertyDoubleAsync(handle, "sub-shadow-offset", 0.0)
+                    self.setPropertyStringAsync(handle, "sub-border-color", "#FF000000")
+                    switch normalized.edgeStyle {
+                    case .outline:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 2.5)
+                    case .outlineAndShadow:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 2.2)
+                    case .dropShadow, .none:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 0.0)
+                    }
+                } else {
+                    self.setPropertyStringAsync(handle, "sub-border-style", "outline-and-shadow")
+                    switch normalized.edgeStyle {
+                    case .outline:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 2.5)
+                        self.setPropertyStringAsync(handle, "sub-border-color", "#FF000000")
+                        self.setPropertyDoubleAsync(handle, "sub-shadow-offset", 0.0)
+                        self.setPropertyStringAsync(handle, "sub-back-color", "#00000000")
+                    case .dropShadow:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 0.5)
+                        self.setPropertyStringAsync(handle, "sub-border-color", "#80000000")
+                        self.setPropertyDoubleAsync(handle, "sub-shadow-offset", 2.2)
+                        self.setPropertyStringAsync(handle, "sub-back-color", "#CC000000")
+                    case .outlineAndShadow:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 2.2)
+                        self.setPropertyStringAsync(handle, "sub-border-color", "#FF000000")
+                        self.setPropertyDoubleAsync(handle, "sub-shadow-offset", 1.8)
+                        self.setPropertyStringAsync(handle, "sub-back-color", "#B3000000")
+                    case .none:
+                        self.setPropertyDoubleAsync(handle, "sub-border-size", 0.0)
+                        self.setPropertyStringAsync(handle, "sub-border-color", "#00000000")
+                        self.setPropertyDoubleAsync(handle, "sub-shadow-offset", 0.0)
+                        self.setPropertyStringAsync(handle, "sub-back-color", "#00000000")
+                    }
+                }
+            }
+            if prev == nil || normalized.bottomOffset != prev?.bottomOffset {
+                self.setPropertyInt64Async(handle, "sub-pos", Int64(100 - normalized.bottomOffset))
             }
             if prev == nil || normalized.overrideASSStyles != prev?.overrideASSStyles {
                 self.setPropertyStringAsync(handle, "sub-ass-override", normalized.overrideASSStyles ? "force" : "no")
