@@ -90,6 +90,9 @@ actor TokenManager {
         ContinueThumbCache.shared.removeAll(forAccountId: accountId, legacyFileIds: deletedFileIds)
         DriveImagePipeline.shared.clearCaches(forAccountId: accountId)
         ExternalSubtitleManager.shared.clearCache(forAccountId: accountId)
+        Task { @MainActor in
+            OfflineDownloadManager.shared.cancelActiveDownloads(forAccountId: accountId)
+        }
 
         if let rawToken = tokenToRevoke, !rawToken.isEmpty {
             await bestEffortRevoke(token: rawToken, accountId: accountId)
