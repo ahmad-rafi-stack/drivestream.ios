@@ -22,7 +22,7 @@ final class CustomScrubberControl: UIControl {
     private var lastPreviewSeekSentAt: TimeInterval = 0
     private var pendingPreviewSeekTarget: Double?
     private var previewSeekTimer: Timer?
-    private let previewSeekInterval: TimeInterval = 0.35
+    var previewSeekInterval: TimeInterval = 0.35
 
     private let trackBackgroundLayer = CALayer()
     private let progressLayer = CALayer()

@@ -1190,6 +1190,7 @@ final class VideoPlayerViewController: UIViewController {
         setScrubTimePillVisible(false, animated: false)
         cancelActiveHorizontalSeek()
         scrubber.reset()
+        scrubber.previewSeekInterval = (currentLocalItem != nil) ? 0.12 : 0.35
         currentPosition = startAt
         currentDuration = resolvedDuration
         if resolvedDuration > 0 {
@@ -1571,15 +1572,15 @@ final class VideoPlayerViewController: UIViewController {
                 rightRippleView.show(side: .right, totalSeconds: accumulatedSkipSeconds)
             }
 
-            // Coalesce multi-taps into 1 smooth seek
+            // Coalesce multi-taps briefly (80ms) and use fast keyframe seek for VLC-like snappy skips
             skipCommitWorkItem?.cancel()
             let commitWork = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
                 let finalTarget = self.clampPosition(self.skipBasePosition + Double(self.accumulatedSkipSeconds))
-                self.engine?.seek(to: finalTarget, exact: true)
+                self.engine?.seek(to: finalTarget, exact: false)
             }
             skipCommitWorkItem = commitWork
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: commitWork)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: commitWork)
 
             skipWindowWorkItem?.cancel()
             let resetWindow = DispatchWorkItem { [weak self] in
@@ -1739,16 +1740,17 @@ final class VideoPlayerViewController: UIViewController {
             horizontalSeekDeltaLabel.text = AppPreferences.formatSignedSeekDelta(actualDelta)
             horizontalSeekTimeLabel.text = "\(AppPreferences.formatClock(target)) / \(AppPreferences.formatClock(currentDuration))"
 
+            let previewInterval: CFTimeInterval = (currentLocalItem != nil) ? 0.12 : 0.35
             let now = CACurrentMediaTime()
             let elapsedSinceLast = now - lastHorizontalPreviewSentAt
             horizontalSeekPreviewWorkItem?.cancel()
             horizontalSeekPreviewWorkItem = nil
 
-            if elapsedSinceLast >= 0.35 {
+            if elapsedSinceLast >= previewInterval {
                 lastHorizontalPreviewSentAt = now
                 engine?.previewScrub(to: target)
             } else {
-                let remaining = 0.35 - elapsedSinceLast
+                let remaining = previewInterval - elapsedSinceLast
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, self.isHorizontalSeeking else { return }
                     self.lastHorizontalPreviewSentAt = CACurrentMediaTime()

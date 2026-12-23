@@ -474,7 +474,7 @@ final class MPVEngine: PlayerEngine {
                 clamped = requested
             }
 
-            self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), "absolute+exact"])
+            self.runCommandAsync(handle, ["seek", String(format: "%.3f", clamped), "absolute+keyframes"])
             if self.hasFileLoadedForGeneration && self.hasPlaybackRestartForGeneration {
                 self.savedPosition = clamped
             }
