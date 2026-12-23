@@ -408,6 +408,287 @@ final class OfflineDownloadManager: ObservableObject {
         deleteItems(ids: matchingIds)
     }
 
+    // MARK: - Rename Folder & File (Preserves Watch History, Thumbnails & Sidecar Subtitles)
+
+    enum RenameError: LocalizedError, Equatable {
+        case invalidName(String)
+        case downloadInProgress(String)
+        case notFound
+        case fileSystemError(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidName(let msg): return msg
+            case .downloadInProgress(let msg): return msg
+            case .notFound: return "Item tidak ditemukan."
+            case .fileSystemError(let msg): return msg
+            }
+        }
+    }
+
+    @discardableResult
+    func renameFolder(fromSlug oldSlug: String, toNewDisplayName rawNewName: String) -> Result<String, RenameError> {
+        guard !oldSlug.isEmpty else {
+            return .failure(.notFound)
+        }
+        let sanitized = OfflineStorageRoot.sanitizeFolderSlug(rawNewName)
+        guard !sanitized.slug.isEmpty else {
+            return .failure(.invalidName("Nama folder tidak valid atau kosong."))
+        }
+
+        let matchingIndices = items.indices.filter { items[$0].folderSlug == oldSlug }
+        guard !matchingIndices.isEmpty else {
+            return .failure(.notFound)
+        }
+
+        let hasActiveInOld = matchingIndices.contains { items[$0].status.isDownloading }
+        let hasActiveInTarget = items.contains { $0.folderSlug == sanitized.slug && $0.status.isDownloading }
+        if hasActiveInOld || hasActiveInTarget {
+            return .failure(.downloadInProgress("Jeda unduhan aktif di folder ini terlebih dahulu sebelum mengubah nama."))
+        }
+
+        let newSlug = sanitized.slug
+        let newDisplay = sanitized.displayName
+
+        // Display-name-only update (slug unchanged)
+        if newSlug == oldSlug {
+            for idx in matchingIndices {
+                items[idx].folderDisplayName = newDisplay
+            }
+            persistIndexAsync()
+            return .success(newDisplay)
+        }
+
+        // Case-insensitive same folder on APFS (e.g. "naruto" -> "Naruto")
+        let isCaseOnlyFolderRename = (newSlug.lowercased() == oldSlug.lowercased())
+        let rootURL = OfflineStorageRoot.downloadsDirectoryURL
+        let oldDirURL = rootURL.appendingPathComponent(oldSlug, isDirectory: true)
+        let newDirURL = rootURL.appendingPathComponent(newSlug, isDirectory: true)
+
+        if isCaseOnlyFolderRename {
+            let moveError: String? = ioQueue.sync { [fileManager] in
+                guard fileManager.fileExists(atPath: oldDirURL.path) else { return nil }
+                let tempDirURL = rootURL.appendingPathComponent(".rename_\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try fileManager.moveItem(at: oldDirURL, to: tempDirURL)
+                    try fileManager.moveItem(at: tempDirURL, to: newDirURL)
+                    OfflineStorageRoot.ensureDirectoryExcludedFromBackup(newDirURL)
+                    return nil
+                } catch {
+                    return "Gagal mengubah nama folder: \(error.localizedDescription)"
+                }
+            }
+            if let err = moveError {
+                return .failure(.fileSystemError(err))
+            }
+
+            for idx in matchingIndices {
+                items[idx].folderDisplayName = newDisplay
+                items[idx].folderSlug = newSlug
+                let fileNameOnly = (items[idx].relativeFilePath as NSString).lastPathComponent
+                items[idx].relativeFilePath = "\(newSlug)/\(fileNameOnly)"
+                let partNameOnly = (items[idx].relativePartPath as NSString).lastPathComponent
+                items[idx].relativePartPath = "\(newSlug)/\(partNameOnly)"
+                items[idx].sidecarSubtitleRelativePaths = items[idx].sidecarSubtitleRelativePaths.map { rel in
+                    let subName = (rel as NSString).lastPathComponent
+                    return "\(newSlug)/\(subName)"
+                }
+            }
+            persistIndexAsync()
+            DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(newDisplay)'")
+            return .success(newDisplay)
+        }
+
+        // Different slug (move/merge files cleanly into newDirURL)
+        var reservedLowerPaths = Set(
+            items
+                .filter { $0.folderSlug != oldSlug }
+                .map { $0.relativeFilePath.lowercased() }
+        )
+
+        struct PlannedMove {
+            let itemIndex: Int
+            let oldVideoURL: URL
+            let newVideoURL: URL
+            let newRelVideoPath: String
+            let oldPartURL: URL
+            let newPartURL: URL
+            let newRelPartPath: String
+            let subMoves: [(oldURL: URL, newURL: URL, newRelPath: String)]
+        }
+
+        var plans: [PlannedMove] = []
+        for idx in matchingIndices {
+            let item = items[idx]
+            let videoBaseName = (item.relativeFilePath as NSString).lastPathComponent
+            let uniqueVideoRel = Self.nextUniqueRelativePath(
+                folderSlug: newSlug,
+                fileName: videoBaseName,
+                reservedLowerPaths: &reservedLowerPaths,
+                fileManager: fileManager
+            )
+            let partBaseName = (item.relativePartPath as NSString).lastPathComponent
+            let newRelPart = "\(newSlug)/\(partBaseName)"
+
+            var subMoves: [(oldURL: URL, newURL: URL, newRelPath: String)] = []
+            for oldSubRel in item.sidecarSubtitleRelativePaths {
+                let subBaseName = (oldSubRel as NSString).lastPathComponent
+                let newSubRel = Self.nextUniqueRelativePath(
+                    folderSlug: newSlug,
+                    fileName: subBaseName,
+                    reservedLowerPaths: &reservedLowerPaths,
+                    fileManager: fileManager
+                )
+                subMoves.append((
+                    oldURL: rootURL.appendingPathComponent(oldSubRel),
+                    newURL: rootURL.appendingPathComponent(newSubRel),
+                    newRelPath: newSubRel
+                ))
+            }
+
+            plans.append(PlannedMove(
+                itemIndex: idx,
+                oldVideoURL: item.localFileURL,
+                newVideoURL: rootURL.appendingPathComponent(uniqueVideoRel),
+                newRelVideoPath: uniqueVideoRel,
+                oldPartURL: item.partFileURL,
+                newPartURL: rootURL.appendingPathComponent(newRelPart),
+                newRelPartPath: newRelPart,
+                subMoves: subMoves
+            ))
+        }
+
+        let moveError: String? = ioQueue.sync { [fileManager] in
+            OfflineStorageRoot.ensureDirectoryExcludedFromBackup(newDirURL)
+            do {
+                for plan in plans {
+                    if fileManager.fileExists(atPath: plan.oldVideoURL.path) {
+                        try fileManager.moveItem(at: plan.oldVideoURL, to: plan.newVideoURL)
+                        OfflineStorageRoot.markFileExcludedFromBackup(plan.newVideoURL)
+                    }
+                    if fileManager.fileExists(atPath: plan.oldPartURL.path) {
+                        if fileManager.fileExists(atPath: plan.newPartURL.path) {
+                            try? fileManager.removeItem(at: plan.newPartURL)
+                        }
+                        try fileManager.moveItem(at: plan.oldPartURL, to: plan.newPartURL)
+                        OfflineStorageRoot.markFileExcludedFromBackup(plan.newPartURL)
+                    }
+                    for sub in plan.subMoves where fileManager.fileExists(atPath: sub.oldURL.path) {
+                        try fileManager.moveItem(at: sub.oldURL, to: sub.newURL)
+                        OfflineStorageRoot.markFileExcludedFromBackup(sub.newURL)
+                    }
+                }
+                if let remaining = try? fileManager.contentsOfDirectory(atPath: oldDirURL.path), remaining.isEmpty {
+                    try? fileManager.removeItem(at: oldDirURL)
+                }
+                return nil
+            } catch {
+                return "Gagal memindahkan berkas folder: \(error.localizedDescription)"
+            }
+        }
+        if let err = moveError {
+            return .failure(.fileSystemError(err))
+        }
+
+        for plan in plans {
+            let idx = plan.itemIndex
+            items[idx].folderDisplayName = newDisplay
+            items[idx].folderSlug = newSlug
+            items[idx].relativeFilePath = plan.newRelVideoPath
+            items[idx].relativePartPath = plan.newRelPartPath
+            items[idx].sidecarSubtitleRelativePaths = plan.subMoves.map { $0.newRelPath }
+        }
+        // Keep display name consistent if merged into an existing folder with same slug
+        for idx in items.indices where items[idx].folderSlug == newSlug {
+            items[idx].folderDisplayName = newDisplay
+        }
+        persistIndexAsync()
+        DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(newDisplay)' (\(plans.count) item(s))")
+        return .success(newDisplay)
+    }
+
+    @discardableResult
+    func renameItem(id: String, toNewName rawNewName: String) -> Result<String, RenameError> {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            return .failure(.notFound)
+        }
+        if items[idx].status.isDownloading {
+            return .failure(.downloadInProgress("Jeda unduhan aktif terlebih dahulu sebelum mengubah nama file."))
+        }
+
+        let trimmed = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(.invalidName("Nama file tidak boleh kosong."))
+        }
+
+        let item = items[idx]
+        let originalExt = item.fileExtension.isEmpty
+            ? (item.fileName as NSString).pathExtension.lowercased()
+            : item.fileExtension.lowercased()
+
+        let withPreservedExt: String
+        if !originalExt.isEmpty && !trimmed.lowercased().hasSuffix(".\(originalExt)") {
+            withPreservedExt = "\(trimmed).\(originalExt)"
+        } else {
+            withPreservedExt = trimmed
+        }
+
+        let sanitizedFileName = OfflineStorageRoot.sanitizeFileName(
+            withPreservedExt,
+            fallbackExt: originalExt.isEmpty ? "mkv" : originalExt
+        )
+        if sanitizedFileName == item.fileName {
+            return .success(item.fileName)
+        }
+
+        let oldURL = item.localFileURL
+        let newRelPath: String
+        let isCaseOnlyFileRename: Bool
+        let candidateRel = item.folderSlug.isEmpty ? sanitizedFileName : "\(item.folderSlug)/\(sanitizedFileName)"
+        if candidateRel.lowercased() == item.relativeFilePath.lowercased() {
+            newRelPath = candidateRel
+            isCaseOnlyFileRename = true
+        } else {
+            newRelPath = makeUniqueRelativePath(folderSlug: item.folderSlug, fileName: sanitizedFileName, excludingId: item.id)
+            isCaseOnlyFileRename = false
+        }
+
+        let newURL = OfflineStorageRoot.downloadsDirectoryURL.appendingPathComponent(newRelPath)
+        let moveError: String? = ioQueue.sync { [fileManager] in
+            guard fileManager.fileExists(atPath: oldURL.path) else { return nil }
+            do {
+                if isCaseOnlyFileRename {
+                    let tempURL = oldURL.deletingLastPathComponent().appendingPathComponent(".rename_\(UUID().uuidString)")
+                    try fileManager.moveItem(at: oldURL, to: tempURL)
+                    try fileManager.moveItem(at: tempURL, to: newURL)
+                } else {
+                    try fileManager.moveItem(at: oldURL, to: newURL)
+                }
+                OfflineStorageRoot.markFileExcludedFromBackup(newURL)
+                return nil
+            } catch {
+                return "Gagal mengubah nama file: \(error.localizedDescription)"
+            }
+        }
+        if let err = moveError {
+            return .failure(.fileSystemError(err))
+        }
+
+        let finalFileName = (newRelPath as NSString).lastPathComponent
+        items[idx].fileName = finalFileName
+        items[idx].relativeFilePath = newRelPath
+        persistIndexAsync()
+
+        ActiveSessionStore.shared.updateWatchRecordFileName(
+            accountId: "local",
+            fileId: item.id,
+            newFileName: finalFileName
+        )
+
+        DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed offline file '\(item.fileName)' -> '\(finalFileName)'")
+        return .success(finalFileName)
+    }
+
     /// Cancels any active/queued downloads belonging to a removed Google account while preserving already completed offline files.
     func cancelActiveDownloads(forAccountId accountId: String) {
         let toRemove = Set(items.filter {
@@ -850,6 +1131,30 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     // MARK: - Path Collision & Startup Reconciliation
+
+    private static func nextUniqueRelativePath(
+        folderSlug: String,
+        fileName: String,
+        reservedLowerPaths: inout Set<String>,
+        fileManager: FileManager
+    ) -> String {
+        let ext = (fileName as NSString).pathExtension
+        let base = (fileName as NSString).deletingPathExtension
+
+        var candidateName = fileName
+        var counter = 2
+        while true {
+            let rel = folderSlug.isEmpty ? candidateName : "\(folderSlug)/\(candidateName)"
+            let lowerRel = rel.lowercased()
+            let fullURL = OfflineStorageRoot.downloadsDirectoryURL.appendingPathComponent(rel)
+            if !reservedLowerPaths.contains(lowerRel) && !fileManager.fileExists(atPath: fullURL.path) {
+                reservedLowerPaths.insert(lowerRel)
+                return rel
+            }
+            candidateName = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            counter += 1
+        }
+    }
 
     private func makeUniqueRelativePath(folderSlug: String, fileName: String, excludingId: String? = nil) -> String {
         let existingPaths = Set(items.compactMap { item -> String? in

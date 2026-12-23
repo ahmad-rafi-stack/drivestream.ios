@@ -205,6 +205,64 @@ final class ActiveSessionStore: ObservableObject {
         return watchRecordsCache[key]
     }
 
+    func updateWatchRecordFileName(accountId: String, fileId: String, newFileName: String) {
+        let trimmed = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = "\(accountId)::\(fileId)"
+
+        cacheLock.lock()
+        guard let existing = watchRecordsCache[key], existing.fileName != trimmed else {
+            cacheLock.unlock()
+            return
+        }
+        watchRecordsCache[key] = WatchRecord(
+            accountId: existing.accountId,
+            fileId: existing.fileId,
+            parentFolderId: existing.parentFolderId,
+            fileName: trimmed,
+            position: existing.position,
+            duration: existing.duration,
+            isWatched: existing.isWatched,
+            lastPlayedAt: existing.lastPlayedAt
+        )
+        let snapshotMap = watchRecordsCache
+        let sortedList = sortedWatchRecordsLocked()
+        cacheLock.unlock()
+
+        publishWatchRecords(sortedList)
+
+        queue.async {
+            if let data = try? self.encoder.encode(snapshotMap) {
+                try? data.write(to: self.watchRecordsURL, options: .atomic)
+            }
+            if let session = self.loadActiveSessionFromDisk(),
+               session.accountId == accountId,
+               session.fileId == fileId,
+               session.fileName != trimmed {
+                let updatedSession = ActivePlayerSession(
+                    sourceKind: session.sourceKind,
+                    accountId: session.accountId,
+                    fileId: session.fileId,
+                    parentFolderId: session.parentFolderId,
+                    fileName: trimmed,
+                    localBookmarkData: session.localBookmarkData,
+                    renderer: session.renderer,
+                    position: session.position,
+                    duration: session.duration,
+                    audioTrackPref: session.audioTrackPref,
+                    subTrackPref: session.subTrackPref,
+                    orientationMode: session.orientationMode,
+                    isScreenLocked: session.isScreenLocked,
+                    updatedAt: session.updatedAt
+                )
+                if let data = try? self.encoder.encode(updatedSession) {
+                    try? data.write(to: self.activeSessionURL, options: .atomic)
+                }
+                self.publishActiveSession(updatedSession)
+            }
+        }
+    }
+
     func removeAllData(forAccountId accountId: String, sync: Bool = false) {
         cacheLock.lock()
         let keysToRemove = watchRecordsCache.compactMap { $0.value.accountId == accountId ? $0.key : nil }

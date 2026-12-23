@@ -94,7 +94,7 @@ struct OfflineDownloadItem: Codable, Identifiable, Equatable {
     let id: String
     let sourceAccountId: String
     let sourceFileId: String
-    let fileName: String
+    var fileName: String
     let fileExtension: String
     /// Original 1-level Drive parent folder display name (e.g. `"Naruto"`), or `""` for root loose files.
     var folderDisplayName: String

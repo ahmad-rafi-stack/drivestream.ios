@@ -7,6 +7,7 @@ struct DownloadsView: View {
     @ObservedObject private var thumbCache = ContinueThumbCache.shared
 
     @State private var folderPendingDeletion: OfflineFolderGroup?
+    @State private var alertErrorMessage: String?
 
     var body: some View {
         NavigationView {
@@ -60,6 +61,19 @@ struct DownloadsView: View {
             } else {
                 Text("")
             }
+        }
+        .alert(
+            "Unduhan",
+            isPresented: Binding(
+                get: { alertErrorMessage != nil },
+                set: { if !$0 { alertErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                alertErrorMessage = nil
+            }
+        } message: {
+            Text(alertErrorMessage ?? "")
         }
     }
 
@@ -157,6 +171,24 @@ struct DownloadsView: View {
                     Button(role: .destructive) {
                         folderPendingDeletion = folder
                     } label: {
+                        Label("Hapus", systemImage: "trash")
+                    }
+                    Button {
+                        promptRenameFolder(folder)
+                    } label: {
+                        Label("Ubah Nama", systemImage: "pencil")
+                    }
+                    .tint(.blue)
+                }
+                .contextMenu {
+                    Button {
+                        promptRenameFolder(folder)
+                    } label: {
+                        Label("Ubah Nama Folder", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        folderPendingDeletion = folder
+                    } label: {
                         Label("Hapus Folder", systemImage: "trash")
                     }
                 }
@@ -182,7 +214,27 @@ struct DownloadsView: View {
                         isSelected: false
                     )
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            downloadManager.deleteItem(item)
+                        }
+                    } label: {
+                        Label("Hapus", systemImage: "trash")
+                    }
+                    Button {
+                        promptRenameFile(item)
+                    } label: {
+                        Label("Ubah Nama", systemImage: "pencil")
+                    }
+                    .tint(.blue)
+                }
+                .contextMenu {
+                    Button {
+                        promptRenameFile(item)
+                    } label: {
+                        Label("Ubah Nama File", systemImage: "pencil")
+                    }
                     Button(role: .destructive) {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             downloadManager.deleteItem(item)
@@ -191,6 +243,37 @@ struct DownloadsView: View {
                         Label("Hapus", systemImage: "trash")
                     }
                 }
+            }
+        }
+    }
+
+    private func promptRenameFolder(_ folder: OfflineFolderGroup) {
+        OfflineTextInputAlert.present(
+            title: "Ubah Nama Folder",
+            message: nil,
+            initialText: folder.displayName,
+            placeholder: "Nama folder baru",
+            confirmTitle: "Simpan"
+        ) { newName in
+            if case .failure(let err) = downloadManager.renameFolder(fromSlug: folder.folderSlug, toNewDisplayName: newName) {
+                alertErrorMessage = err.localizedDescription
+            }
+        }
+    }
+
+    private func promptRenameFile(_ item: OfflineDownloadItem) {
+        let baseName = (item.fileName as NSString).deletingPathExtension
+        let ext = item.fileExtension.isEmpty ? (item.fileName as NSString).pathExtension : item.fileExtension
+        let msg = ext.isEmpty ? nil : "Ekstensi .\(ext.lowercased()) dipertahankan otomatis."
+        OfflineTextInputAlert.present(
+            title: "Ubah Nama File",
+            message: msg,
+            initialText: baseName.isEmpty ? item.fileName : baseName,
+            placeholder: "Nama file baru",
+            confirmTitle: "Simpan"
+        ) { newName in
+            if case .failure(let err) = downloadManager.renameItem(id: item.id, toNewName: newName) {
+                alertErrorMessage = err.localizedDescription
             }
         }
     }
@@ -225,6 +308,7 @@ private struct DownloadFolderDetailView: View {
 
     @State private var isSelecting: Bool = false
     @State private var selectedIds: Set<String> = []
+    @State private var alertErrorMessage: String?
 
     private var folderGroup: OfflineFolderGroup? {
         downloadManager.folderGroup(forSlug: folderSlug)
@@ -283,8 +367,30 @@ private struct DownloadFolderDetailView: View {
                                     isSelected: isSelected
                                 )
                             }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if !isSelecting {
+                                    Button(role: .destructive) {
+                                        withAnimation(.easeInOut(duration: 0.25)) {
+                                            downloadManager.deleteItem(item)
+                                        }
+                                    } label: {
+                                        Label("Hapus", systemImage: "trash")
+                                    }
+                                    Button {
+                                        promptRenameFile(item)
+                                    } label: {
+                                        Label("Ubah Nama", systemImage: "pencil")
+                                    }
+                                    .tint(.blue)
+                                }
+                            }
+                            .contextMenu {
+                                if !isSelecting {
+                                    Button {
+                                        promptRenameFile(item)
+                                    } label: {
+                                        Label("Ubah Nama File", systemImage: "pencil")
+                                    }
                                     Button(role: .destructive) {
                                         withAnimation(.easeInOut(duration: 0.25)) {
                                             downloadManager.deleteItem(item)
@@ -368,6 +474,36 @@ private struct DownloadFolderDetailView: View {
             if isEmpty && isSelecting {
                 isSelecting = false
                 selectedIds.removeAll()
+            }
+        }
+        .alert(
+            "Unduhan",
+            isPresented: Binding(
+                get: { alertErrorMessage != nil },
+                set: { if !$0 { alertErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                alertErrorMessage = nil
+            }
+        } message: {
+            Text(alertErrorMessage ?? "")
+        }
+    }
+
+    private func promptRenameFile(_ item: OfflineDownloadItem) {
+        let baseName = (item.fileName as NSString).deletingPathExtension
+        let ext = item.fileExtension.isEmpty ? (item.fileName as NSString).pathExtension : item.fileExtension
+        let msg = ext.isEmpty ? nil : "Ekstensi .\(ext.lowercased()) dipertahankan otomatis."
+        OfflineTextInputAlert.present(
+            title: "Ubah Nama File",
+            message: msg,
+            initialText: baseName.isEmpty ? item.fileName : baseName,
+            placeholder: "Nama file baru",
+            confirmTitle: "Simpan"
+        ) { newName in
+            if case .failure(let err) = downloadManager.renameItem(id: item.id, toNewName: newName) {
+                alertErrorMessage = err.localizedDescription
             }
         }
     }
@@ -679,6 +815,48 @@ private enum OfflinePlayerPresenter {
             initialDuration: initialDuration
         )
         presenter.present(playerVC, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+
+        var current = keyWindow?.rootViewController
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+}
+
+/// Native iOS 15 text-input alert (SwiftUI `.alert` with `TextField` requires iOS 16+).
+@MainActor
+private enum OfflineTextInputAlert {
+    static func present(
+        title: String,
+        message: String?,
+        initialText: String,
+        placeholder: String,
+        confirmTitle: String,
+        onConfirm: @escaping (String) -> Void
+    ) {
+        guard let presenter = topViewController() else { return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addTextField { textField in
+            textField.text = initialText
+            textField.placeholder = placeholder
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .sentences
+            textField.returnKeyType = .done
+        }
+        alert.addAction(UIAlertAction(title: "Batal", style: .cancel))
+        alert.addAction(UIAlertAction(title: confirmTitle, style: .default) { _ in
+            let value = alert.textFields?.first?.text ?? ""
+            onConfirm(value)
+        })
+        presenter.present(alert, animated: true)
     }
 
     private static func topViewController() -> UIViewController? {
