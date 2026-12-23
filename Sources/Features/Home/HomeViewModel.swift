@@ -17,7 +17,7 @@ final class HomeViewModel: ObservableObject {
 
         if AppPreferences.shared.autoReopenPlayerAfterJetsam,
            let session = ActiveSessionStore.shared.activeSession,
-           session.sourceKind == .googleDrive {
+           (session.sourceKind == .googleDrive || session.sourceKind == .localFile) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.resumeJetsamSession(session)
             }
@@ -25,6 +25,21 @@ final class HomeViewModel: ObservableObject {
     }
 
     func resumeJetsamSession(_ session: ActivePlayerSession) {
+        if session.sourceKind == .localFile {
+            guard let localItem = OfflineDownloadManager.shared.completedItem(id: session.fileId) else {
+                ActiveSessionStore.shared.clearActiveSession(sync: false)
+                errorMessage = "File unduhan lokal untuk sesi ini sudah dihapus."
+                return
+            }
+            presentLocalPlayer(
+                item: localItem,
+                startAt: session.position,
+                initialDuration: session.duration,
+                restoreOrientationMode: session.orientationMode,
+                restoreScreenLocked: session.isScreenLocked
+            )
+            return
+        }
         guard session.sourceKind == .googleDrive else {
             ActiveSessionStore.shared.clearActiveSession(sync: false)
             return
@@ -78,6 +93,22 @@ final class HomeViewModel: ObservableObject {
     }
 
     func openWatchRecord(_ record: WatchRecord) {
+        if record.accountId == "local" {
+            guard let localItem = OfflineDownloadManager.shared.completedItem(id: record.fileId) else {
+                _ = ActiveSessionStore.shared.deleteWatchRecords(ids: [record.id])
+                errorMessage = "File unduhan lokal untuk riwayat ini sudah dihapus."
+                return
+            }
+            let startAt = record.isWatched ? 0 : record.position
+            presentLocalPlayer(
+                item: localItem,
+                startAt: startAt,
+                initialDuration: record.duration,
+                restoreOrientationMode: nil,
+                restoreScreenLocked: false
+            )
+            return
+        }
         guard let account = AccountStore.shared.account(for: record.accountId) else {
             errorMessage = "Akun Google Drive untuk riwayat ini tidak ditemukan."
             return
@@ -181,6 +212,27 @@ final class HomeViewModel: ObservableObject {
             startAt: startAt,
             initialDuration: initialDuration,
             playlistLoader: playlistLoader,
+            restoreOrientationMode: restoreOrientationMode,
+            restoreScreenLocked: restoreScreenLocked
+        )
+        presenter.present(playerVC, animated: true)
+    }
+
+    private func presentLocalPlayer(
+        item: OfflineDownloadItem,
+        startAt: Double,
+        initialDuration: Double = 0,
+        restoreOrientationMode: String?,
+        restoreScreenLocked: Bool
+    ) {
+        guard let presenter = Self.topViewController() else { return }
+        let playlist = OfflineDownloadManager.shared.playlistForItem(item)
+        let playerVC = VideoPlayerViewController(
+            localItem: item,
+            localPlaylist: playlist,
+            renderer: .gpuNext,
+            startAt: startAt,
+            initialDuration: initialDuration,
             restoreOrientationMode: restoreOrientationMode,
             restoreScreenLocked: restoreScreenLocked
         )

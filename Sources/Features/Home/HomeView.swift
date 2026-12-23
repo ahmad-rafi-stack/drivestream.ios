@@ -5,12 +5,27 @@ struct HomeView: View {
     @ObservedObject private var sessionStore = ActiveSessionStore.shared
     @ObservedObject private var accountStore = AccountStore.shared
     @ObservedObject private var thumbCache = ContinueThumbCache.shared
+    @ObservedObject private var downloadManager = OfflineDownloadManager.shared
 
     private var filteredRecords: [WatchRecord] {
-        guard let activeId = accountStore.activeAccount?.accountId else {
-            return sessionStore.watchRecords.filter { $0.accountId != "local" }
+        let activeId = accountStore.activeAccount?.accountId
+        return sessionStore.watchRecords.filter { record in
+            if record.accountId == "local" {
+                return downloadManager.completedItem(id: record.fileId) != nil
+            }
+            if let activeId = activeId {
+                return record.accountId == activeId
+            }
+            return false
         }
-        return sessionStore.watchRecords.filter { $0.accountId == activeId }
+    }
+
+    private func canResumeJetsamSession(_ session: ActivePlayerSession) -> Bool {
+        if session.sourceKind == .localFile {
+            return downloadManager.completedItem(id: session.fileId) != nil
+        }
+        return session.sourceKind == .googleDrive &&
+            accountStore.accounts.contains(where: { $0.accountId == session.accountId })
     }
 
     private var allVisibleSelected: Bool {
@@ -29,8 +44,7 @@ struct HomeView: View {
             List {
                 if !viewModel.isSelecting,
                    let activeSession = sessionStore.activeSession,
-                   activeSession.sourceKind == .googleDrive,
-                   accountStore.accounts.contains(where: { $0.accountId == activeSession.accountId }) {
+                   canResumeJetsamSession(activeSession) {
                     jetsamRecoverySection(activeSession)
                 }
 
@@ -156,7 +170,7 @@ struct HomeView: View {
             header: Text("Lanjutkan Menonton"),
             footer: Text(accountStore.activeAccount.map { "Riwayat untuk \($0.email). Geser kiri pada item untuk menghapus." } ?? "Tautkan akun Google Drive di tab Pengaturan untuk mulai menonton.")
         ) {
-            if accountStore.accounts.isEmpty {
+            if accountStore.accounts.isEmpty && filteredRecords.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "play.tv")
                         .font(.system(size: 36))
@@ -247,7 +261,7 @@ struct HomeView: View {
 
     private var accountPickerMenu: some View {
         Menu {
-            if accountStore.accounts.isEmpty {
+            if accountStore.accounts.isEmpty && filteredRecords.isEmpty {
                 Text("Belum ada akun tertaut")
             } else {
                 ForEach(accountStore.accounts) { account in
@@ -336,6 +350,15 @@ private struct ContinueWatchingRowView: View {
                     .tint(record.isWatched ? .green : .accentColor)
 
                 HStack(spacing: 8) {
+                    if record.accountId == "local" {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption2)
+                            Text("Offline")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundColor(.green)
+                    }
                     if record.isWatched {
                         HStack(spacing: 3) {
                             Image(systemName: "checkmark.circle.fill")

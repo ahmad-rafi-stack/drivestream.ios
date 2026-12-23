@@ -13,6 +13,9 @@ final class VideoPlayerViewController: UIViewController {
     private var initialStartAt: Double
     private var initialDuration: Double
     private let playlistLoader: FolderPlaylistLoader?
+    private var currentLocalItem: OfflineDownloadItem?
+    private let localPlaylist: [OfflineDownloadItem]
+    private var initialToastMessage: String?
 
     private var engine: MPVEngine!
     private var currentMetalView: MetalLayerView!
@@ -185,6 +188,9 @@ final class VideoPlayerViewController: UIViewController {
         startAt: Double = 0,
         initialDuration: Double = 0,
         playlistLoader: FolderPlaylistLoader? = nil,
+        localItem: OfflineDownloadItem? = nil,
+        localPlaylist: [OfflineDownloadItem] = [],
+        initialToastMessage: String? = nil,
         restoreOrientationMode: String? = nil,
         restoreScreenLocked: Bool = false
     ) {
@@ -194,12 +200,61 @@ final class VideoPlayerViewController: UIViewController {
         self.initialStartAt = max(0, startAt)
         self.initialDuration = (initialDuration.isFinite && initialDuration > 0) ? initialDuration : 0
         self.playlistLoader = playlistLoader
+        self.currentLocalItem = localItem
+        self.localPlaylist = localPlaylist
+        self.initialToastMessage = initialToastMessage
         self.initialRestoreOrientationKey = restoreOrientationMode
         self.initialRestoreLocked = restoreScreenLocked
         super.init(nibName: nil, bundle: nil)
 
         modalPresentationStyle = .fullScreen
         modalPresentationCapturesStatusBarAppearance = true
+    }
+
+    convenience init(
+        localItem: OfflineDownloadItem,
+        localPlaylist: [OfflineDownloadItem] = [],
+        renderer: RendererOption = .gpuNext,
+        startAt: Double = 0,
+        initialDuration: Double = 0,
+        initialToastMessage: String? = nil,
+        restoreOrientationMode: String? = nil,
+        restoreScreenLocked: Bool = false
+    ) {
+        let adapter = Self.makeLocalAdapterDriveItem(for: localItem)
+        let resolvedPlaylist = localPlaylist.isEmpty ? [localItem] : localPlaylist
+        let resolvedInitialDur = initialDuration > 0 ? initialDuration : (localItem.durationSeconds ?? 0)
+        self.init(
+            video: adapter,
+            accountId: "local",
+            renderer: renderer,
+            startAt: startAt,
+            initialDuration: resolvedInitialDur,
+            playlistLoader: nil,
+            localItem: localItem,
+            localPlaylist: resolvedPlaylist,
+            initialToastMessage: initialToastMessage,
+            restoreOrientationMode: restoreOrientationMode,
+            restoreScreenLocked: restoreScreenLocked
+        )
+    }
+
+    private static func makeLocalAdapterDriveItem(for item: OfflineDownloadItem) -> DriveItem {
+        let durationMillis: Int64? = item.durationSeconds.flatMap { $0 > 0 ? Int64($0 * 1000.0) : nil }
+        return DriveItem(
+            id: item.id,
+            name: item.fileName,
+            mimeType: "video/x-matroska",
+            size: item.displaySizeBytes,
+            modifiedTime: nil,
+            modifiedDate: item.completedAt ?? item.createdAt,
+            thumbnailLink: nil,
+            parents: item.folderSlug.isEmpty ? [] : [item.folderSlug],
+            shortcutDetails: nil,
+            videoMediaMetadata: durationMillis.map {
+                DriveItem.VideoMediaMetadata(width: nil, height: nil, durationMillis: $0)
+            }
+        )
     }
 
     required init?(coder: NSCoder) {
@@ -239,10 +294,16 @@ final class VideoPlayerViewController: UIViewController {
         view.clipsToBounds = true
 
         // Grab 0ms scene/grid poster BEFORE clearing DriveImagePipeline memory cache for 3 GB RAM headroom.
-        let initialPoster = ContinueThumbCache.shared.loadThumbnail(
-            accountId: accountId,
-            fileId: currentVideo.effectiveId
-        ) ?? DriveImagePipeline.shared.cachedThumbnail(for: currentVideo, accountId: accountId)
+        let initialPoster: UIImage?
+        if let local = currentLocalItem {
+            initialPoster = ContinueThumbCache.shared.loadThumbnail(accountId: "local", fileId: local.id)
+                ?? ContinueThumbCache.shared.loadThumbnail(accountId: local.sourceAccountId, fileId: local.sourceFileId)
+        } else {
+            initialPoster = ContinueThumbCache.shared.loadThumbnail(
+                accountId: accountId,
+                fileId: currentVideo.effectiveId
+            ) ?? DriveImagePipeline.shared.cachedThumbnail(for: currentVideo, accountId: accountId)
+        }
         DriveImagePipeline.shared.clearMemoryCache(reason: "videoPlayerOpen")
 
         setupVideoContainer()
@@ -262,7 +323,9 @@ final class VideoPlayerViewController: UIViewController {
         let initialMetal = MetalLayerView(frame: view.bounds)
         attachMetalView(initialMetal)
 
-        let tokenProvider = AccountDriveTokenProvider(accountId: accountId)
+        let tokenProvider: DriveTokenProvider? = (currentLocalItem == nil)
+            ? AccountDriveTokenProvider(accountId: accountId)
+            : nil
         engine = MPVEngine(
             renderer: renderer,
             metalLayerView: initialMetal,
@@ -314,6 +377,10 @@ final class VideoPlayerViewController: UIViewController {
         UIApplication.shared.isIdleTimerDisabled = true
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         startObservingHardwareVolume()
+        if let toast = initialToastMessage {
+            initialToastMessage = nil
+            showToast(toast)
+        }
         if !isScreenLocked {
             scheduleHUDAutoHide()
         }
@@ -1142,14 +1209,24 @@ final class VideoPlayerViewController: UIViewController {
         manualSubTask = nil
         updateEpisodeNavButtons()
 
-        ContinueThumbCache.shared.cacheFallbackThumbnailIfMissing(for: video, accountId: accountId)
-
-        let ref = MediaRef(
-            source: .drive(accountId: accountId, fileId: video.effectiveId),
-            fileName: video.name,
-            parentFolderId: playlistLoader?.folderId ?? video.parents.first,
-            expectedFileSize: video.size
-        )
+        let ref: MediaRef
+        if let local = currentLocalItem {
+            ref = MediaRef(
+                source: .localFile(local.localFileURL),
+                fileName: local.fileName,
+                parentFolderId: local.folderSlug.isEmpty ? nil : local.folderSlug,
+                expectedFileSize: local.displaySizeBytes,
+                localStableId: local.id
+            )
+        } else {
+            ContinueThumbCache.shared.cacheFallbackThumbnailIfMissing(for: video, accountId: accountId)
+            ref = MediaRef(
+                source: .drive(accountId: accountId, fileId: video.effectiveId),
+                fileName: video.name,
+                parentFolderId: playlistLoader?.folderId ?? video.parents.first,
+                expectedFileSize: video.size
+            )
+        }
         engine.load(ref, startAt: startAt, paused: false)
         engine.setMuted(isMuted)
         engine.setSpeed(playbackSpeed)
@@ -1160,9 +1237,34 @@ final class VideoPlayerViewController: UIViewController {
         syncEngineUIState()
     }
 
+    private func previousLocalItem() -> OfflineDownloadItem? {
+        guard let current = currentLocalItem,
+              let idx = localPlaylist.firstIndex(where: { $0.id == current.id }),
+              idx > 0 else {
+            return nil
+        }
+        return localPlaylist[idx - 1]
+    }
+
+    private func nextLocalItem() -> OfflineDownloadItem? {
+        guard let current = currentLocalItem,
+              let idx = localPlaylist.firstIndex(where: { $0.id == current.id }),
+              idx + 1 < localPlaylist.count else {
+            return nil
+        }
+        return localPlaylist[idx + 1]
+    }
+
     private func updateEpisodeNavButtons() {
-        let hasPrev = playlistLoader?.previousVideo(before: currentVideo) != nil
-        let hasNext = playlistLoader?.nextVideo(after: currentVideo) != nil
+        let hasPrev: Bool
+        let hasNext: Bool
+        if currentLocalItem != nil {
+            hasPrev = previousLocalItem() != nil
+            hasNext = nextLocalItem() != nil
+        } else {
+            hasPrev = playlistLoader?.previousVideo(before: currentVideo) != nil
+            hasNext = playlistLoader?.nextVideo(after: currentVideo) != nil
+        }
         prevButton.isEnabled = hasPrev
         prevButton.alpha = hasPrev ? 1.0 : 0.35
         nextButton.isEnabled = hasNext
@@ -1172,6 +1274,14 @@ final class VideoPlayerViewController: UIViewController {
     // MARK: - External Subtitle Auto-Detection (PRD §8)
 
     private func autoDetectExternalSubtitlesForCurrentVideo() {
+        if let local = currentLocalItem {
+            let localSubs = OfflineDownloadManager.shared.localSubtitleURLs(for: local)
+            for subURL in localSubs where !autoLoadedExternalSubIds.contains(subURL.path) {
+                autoLoadedExternalSubIds.insert(subURL.path)
+                engine?.addSubtitle(fileURL: subURL)
+            }
+            return
+        }
         guard let loader = playlistLoader else { return }
         let targetVideoId = currentVideo.effectiveId
         let matches = loader.matchingExternalSubtitles(for: currentVideo)
@@ -2362,6 +2472,16 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handlePrevEpisodeTapped() {
+        if let prevLocal = previousLocalItem() {
+            currentLocalItem = prevLocal
+            let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: prevLocal.id)
+            let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
+            let dur = (saved?.duration ?? 0) > 0 ? (saved?.duration ?? 0) : (prevLocal.durationSeconds ?? 0)
+            loadVideo(Self.makeLocalAdapterDriveItem(for: prevLocal), startAt: startAt, initialDuration: dur)
+            showToast("Episode sebelumnya")
+            scheduleHUDAutoHide()
+            return
+        }
         guard let prev = playlistLoader?.previousVideo(before: currentVideo) else { return }
         let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: prev.effectiveId)
         let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
@@ -2371,6 +2491,16 @@ final class VideoPlayerViewController: UIViewController {
     }
 
     @objc private func handleNextEpisodeTapped() {
+        if let nextLocal = nextLocalItem() {
+            currentLocalItem = nextLocal
+            let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: nextLocal.id)
+            let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
+            let dur = (saved?.duration ?? 0) > 0 ? (saved?.duration ?? 0) : (nextLocal.durationSeconds ?? 0)
+            loadVideo(Self.makeLocalAdapterDriveItem(for: nextLocal), startAt: startAt, initialDuration: dur)
+            showToast("Episode berikutnya")
+            scheduleHUDAutoHide()
+            return
+        }
         guard let next = playlistLoader?.nextVideo(after: currentVideo) else { return }
         let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: accountId, fileId: next.effectiveId)
         let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)

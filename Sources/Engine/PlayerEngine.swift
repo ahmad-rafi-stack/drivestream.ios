@@ -27,19 +27,24 @@ struct MediaRef: Equatable {
     let parentFolderId: String?
     let localBookmarkData: Data?
     let expectedFileSize: Int64?
+    /// Stable UUID used for WatchRecord & ContinueThumbCache keys on `.localFile` sources
+    /// so progress/thumbnails survive iOS/TrollStore sandbox container UUID changes.
+    let localStableId: String?
 
     init(
         source: MediaSource,
         fileName: String,
         parentFolderId: String? = nil,
         localBookmarkData: Data? = nil,
-        expectedFileSize: Int64? = nil
+        expectedFileSize: Int64? = nil,
+        localStableId: String? = nil
     ) {
         self.source = source
         self.fileName = fileName
         self.parentFolderId = parentFolderId
         self.localBookmarkData = localBookmarkData
         self.expectedFileSize = expectedFileSize
+        self.localStableId = localStableId
     }
 
     var mpvURLString: String {
@@ -63,7 +68,7 @@ struct MediaRef: Equatable {
     var fileId: String {
         switch source {
         case .localFile(let url):
-            return url.path
+            return localStableId ?? url.path
         case .drive(_, let fileId):
             return fileId
         }
