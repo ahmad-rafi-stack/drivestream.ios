@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct RootTabView: View {
+    @ObservedObject private var downloadManager = OfflineDownloadManager.shared
+
     var body: some View {
         TabView {
             HomeView()
@@ -14,6 +16,13 @@ struct RootTabView: View {
                     Image(systemName: "folder.fill")
                     Text("Jelajah")
                 }
+
+            DownloadsView()
+                .tabItem {
+                    Image(systemName: "arrow.down.circle.fill")
+                    Text("Unduhan")
+                }
+                .badge(downloadManager.activeDownloadCount)
 
             SettingsView()
                 .tabItem {

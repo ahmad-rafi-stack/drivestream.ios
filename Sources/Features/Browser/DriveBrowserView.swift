@@ -5,6 +5,7 @@ struct DriveBrowserView: View {
     @ObservedObject private var accountStore = AccountStore.shared
     @ObservedObject private var sessionStore = ActiveSessionStore.shared
     @ObservedObject private var thumbCache = ContinueThumbCache.shared
+    @ObservedObject private var downloadManager = OfflineDownloadManager.shared
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 10),
@@ -20,6 +21,9 @@ struct DriveBrowserView: View {
                 } else {
                     searchBarHeader
                     breadcrumbBar
+                    if let banner = viewModel.statusBannerMessage {
+                        downloadStatusBanner(banner)
+                    }
                     if viewModel.isLoading && !viewModel.items.isEmpty {
                         inlineLoadingStrip
                     }
@@ -249,6 +253,21 @@ struct DriveBrowserView: View {
         }
     }
 
+    private func downloadStatusBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundColor(.accentColor)
+            Text(message)
+                .font(.caption.weight(.medium))
+                .foregroundColor(.primary)
+                .lineLimit(2)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.accentColor.opacity(0.12))
+    }
+
     private var inlineLoadingStrip: some View {
         HStack(spacing: 8) {
             ProgressView()
@@ -308,6 +327,7 @@ struct DriveBrowserView: View {
         let activeAccountId = accountStore.activeAccount?.accountId ?? ""
         return List {
             ForEach(viewModel.items) { item in
+                let downloadItem = item.isVideo ? downloadManager.existingItem(forAccountId: activeAccountId, fileId: item.effectiveId) : nil
                 let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
                 Button(action: {
                     viewModel.handleItemTap(item)
@@ -316,6 +336,7 @@ struct DriveBrowserView: View {
                         item: item,
                         accountId: activeAccountId,
                         watchRecord: record,
+                        downloadStatus: downloadItem?.status,
                         thumbRevision: thumbCache.revision
                     )
                 }
@@ -326,6 +347,13 @@ struct DriveBrowserView: View {
                         } label: {
                             Label("Sembunyikan", systemImage: "eye.slash")
                         }
+                    } else if item.isVideo && (downloadItem == nil || downloadItem?.status.failureMessage != nil || downloadItem?.status.isPaused == true) {
+                        Button {
+                            viewModel.downloadVideo(item)
+                        } label: {
+                            Label("Unduh", systemImage: "arrow.down.circle.fill")
+                        }
+                        .tint(.blue)
                     }
                 }
                 .contextMenu {
@@ -334,6 +362,31 @@ struct DriveBrowserView: View {
                             viewModel.hideFolder(item)
                         } label: {
                             Label("Sembunyikan Folder", systemImage: "eye.slash")
+                        }
+                    } else if item.isVideo {
+                        if let dl = downloadItem, dl.status.isCompleted {
+                            Button {
+                                viewModel.handleItemTap(item)
+                            } label: {
+                                Label("Putar Offline", systemImage: "play.circle.fill")
+                            }
+                            Button {
+                                viewModel.playVideoFromDrive(item)
+                            } label: {
+                                Label("Putar dari Drive (Streaming)", systemImage: "icloud")
+                            }
+                        } else if let dl = downloadItem, dl.status.isActiveOrQueued {
+                            Button(role: .destructive) {
+                                downloadManager.cancelAndRemoveDownload(id: dl.id)
+                            } label: {
+                                Label("Batalkan Unduhan", systemImage: "xmark.circle")
+                            }
+                        } else {
+                            Button {
+                                viewModel.downloadVideo(item)
+                            } label: {
+                                Label("Unduh ke Lokal", systemImage: "arrow.down.circle")
+                            }
                         }
                     }
                 }
@@ -365,6 +418,7 @@ struct DriveBrowserView: View {
         return ScrollView {
             LazyVGrid(columns: gridColumns, spacing: 12) {
                 ForEach(viewModel.items) { item in
+                    let downloadItem = item.isVideo ? downloadManager.existingItem(forAccountId: activeAccountId, fileId: item.effectiveId) : nil
                     let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
                     Button(action: {
                         viewModel.handleItemTap(item)
@@ -373,6 +427,7 @@ struct DriveBrowserView: View {
                             item: item,
                             accountId: activeAccountId,
                             watchRecord: record,
+                            downloadStatus: downloadItem?.status,
                             thumbRevision: thumbCache.revision
                         )
                     }
@@ -383,6 +438,31 @@ struct DriveBrowserView: View {
                                 viewModel.hideFolder(item)
                             } label: {
                                 Label("Sembunyikan Folder", systemImage: "eye.slash")
+                            }
+                        } else if item.isVideo {
+                            if let dl = downloadItem, dl.status.isCompleted {
+                                Button {
+                                    viewModel.handleItemTap(item)
+                                } label: {
+                                    Label("Putar Offline", systemImage: "play.circle.fill")
+                                }
+                                Button {
+                                    viewModel.playVideoFromDrive(item)
+                                } label: {
+                                    Label("Putar dari Drive (Streaming)", systemImage: "icloud")
+                                }
+                            } else if let dl = downloadItem, dl.status.isActiveOrQueued {
+                                Button(role: .destructive) {
+                                    downloadManager.cancelAndRemoveDownload(id: dl.id)
+                                } label: {
+                                    Label("Batalkan Unduhan", systemImage: "xmark.circle")
+                                }
+                            } else {
+                                Button {
+                                    viewModel.downloadVideo(item)
+                                } label: {
+                                    Label("Unduh ke Lokal", systemImage: "arrow.down.circle")
+                                }
                             }
                         }
                     }
@@ -432,6 +512,7 @@ private struct DriveListRowView: View {
     let item: DriveItem
     let accountId: String
     let watchRecord: WatchRecord?
+    let downloadStatus: OfflineDownloadStatus?
     let thumbRevision: Int
 
     var body: some View {
@@ -477,6 +558,17 @@ private struct DriveListRowView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(.secondary)
                         }
+                        if let dlStatus = downloadStatus {
+                            if dlStatus.isCompleted {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(.green)
+                            } else if dlStatus.isActiveOrQueued {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.caption2)
+                                    .foregroundColor(.blue)
+                            }
+                        }
                     }
                 }
 
@@ -509,6 +601,7 @@ private struct DriveGridCellView: View {
     let item: DriveItem
     let accountId: String
     let watchRecord: WatchRecord?
+    let downloadStatus: OfflineDownloadStatus?
     let thumbRevision: Int
 
     var body: some View {
@@ -522,6 +615,17 @@ private struct DriveGridCellView: View {
                 )
                     .frame(maxWidth: .infinity)
                     .frame(height: 84)
+
+                if let dlStatus = downloadStatus, dlStatus.isCompleted || dlStatus.isActiveOrQueued {
+                    Image(systemName: dlStatus.isCompleted ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        .font(.caption)
+                        .foregroundColor(dlStatus.isCompleted ? .green : .blue)
+                        .padding(3)
+                        .background(Color.black.opacity(0.65))
+                        .clipShape(Circle())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(4)
+                }
 
                 if let rec = watchRecord, rec.isWatched {
                     Image(systemName: "checkmark.circle.fill")

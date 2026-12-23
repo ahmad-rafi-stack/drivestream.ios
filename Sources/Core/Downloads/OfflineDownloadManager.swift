@@ -983,6 +983,9 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     private final class ActiveHTTPTransfer: NSObject, URLSessionDataDelegate {
+        private static let filesEndpoint = "https://www.googleapis.com/drive/v3/files"
+        private static let maxErrorBodyBytes = 16 * 1024
+
         private let fileId: String
         private let accessToken: String
         private let resumeOffset: Int64
@@ -1051,7 +1054,7 @@ final class OfflineDownloadManager: ObservableObject {
         }
 
         private func startRequestOnIOQueue() {
-            var components = URLComponents(string: "\(OfflineDownloadManager.filesEndpoint)/\(fileId)")
+            var components = URLComponents(string: "\(Self.filesEndpoint)/\(fileId)")
             var queryItems = [
                 URLQueryItem(name: "alt", value: "media"),
                 URLQueryItem(name: "supportsAllDrives", value: "true")
@@ -1169,8 +1172,8 @@ final class OfflineDownloadManager: ObservableObject {
                     writeError = "Penyimpanan penuh atau gagal menulis: \(error.localizedDescription)"
                     dataTask.cancel()
                 }
-            } else if errorBodyBuffer.count < OfflineDownloadManager.maxErrorBodyBytes {
-                let remaining = OfflineDownloadManager.maxErrorBodyBytes - errorBodyBuffer.count
+            } else if errorBodyBuffer.count < Self.maxErrorBodyBytes {
+                let remaining = Self.maxErrorBodyBytes - errorBodyBuffer.count
                 errorBodyBuffer.append(data.prefix(remaining))
             }
         }

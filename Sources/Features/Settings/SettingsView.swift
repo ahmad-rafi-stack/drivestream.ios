@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject private var prefs = AppPreferences.shared
     @ObservedObject private var hiddenFoldersStore = HiddenFoldersStore.shared
     @ObservedObject private var sessionMarker = SessionMarker.shared
+    @ObservedObject private var downloadManager = OfflineDownloadManager.shared
 
     var body: some View {
         NavigationView {
@@ -265,8 +266,17 @@ struct SettingsView: View {
     private var storageCacheSection: some View {
         Section(
             header: Text("Penyimpanan & Cache"),
-            footer: Text("Mencakup cache gambar/foto (maks. 150 MB), thumbnail Beranda, dan subtitle eksternal sementara.")
+            footer: Text("Membersihkan cache hanya menghapus cache gambar/foto (maks. 150 MB), thumbnail, dan subtitle sementara — tidak menghapus video di tab Unduhan.")
         ) {
+            HStack {
+                Text("Unduhan Lokal (\(downloadManager.totalCompletedVideoCount) video)")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(AppPreferences.formatByteCount(downloadManager.totalCompletedBytes))
+                    .font(.system(.subheadline, design: .monospaced))
+            }
+
             HStack {
                 Text("Ukuran Cache")
                     .font(.subheadline)

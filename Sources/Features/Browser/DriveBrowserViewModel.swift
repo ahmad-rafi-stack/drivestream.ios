@@ -27,6 +27,7 @@ final class DriveBrowserViewModel: ObservableObject {
     @Published private(set) var isLoadingMore: Bool = false
     @Published private(set) var hasMorePages: Bool = false
     @Published var errorMessage: String?
+    @Published var statusBannerMessage: String?
 
     @Published var sortOption: DriveSortOption = .nameNatural
     @Published var displayMode: BrowserDisplayMode = .list
@@ -48,6 +49,7 @@ final class DriveBrowserViewModel: ObservableObject {
     // Snapshot of current folder items before entering search for instant 0ms restore when search is cleared
     private var preSearchSnapshot: DriveListPage?
     private var suppressSearchPipeline: Bool = false
+    private var statusBannerHideWorkItem: DispatchWorkItem?
 
     var currentFolder: FolderCrumb {
         return folderStack.last ?? FolderCrumb(id: "root", name: "My Drive")
@@ -223,11 +225,74 @@ final class DriveBrowserViewModel: ObservableObject {
         }
 
         if item.isVideo {
-            presentVideoPlayer(item: item, account: activeAccount)
+            if let localItem = OfflineDownloadManager.shared.completedItem(
+                forAccountId: activeAccount.accountId,
+                fileId: item.effectiveId
+            ) {
+                presentLocalVideoPlayer(localItem: localItem, toastMessage: "Memutar versi lokal")
+            } else {
+                presentVideoPlayer(item: item, account: activeAccount)
+            }
             return
         }
 
         errorMessage = "Tipe file '\(item.name)' belum didukung untuk diputar di DriveStream."
+    }
+
+    func playVideoFromDrive(_ item: DriveItem) {
+        guard item.isVideo, let activeAccount = AccountStore.shared.activeAccount else { return }
+        presentVideoPlayer(item: item, account: activeAccount)
+    }
+
+    func downloadVideo(_ item: DriveItem) {
+        guard item.isVideo, let activeAccount = AccountStore.shared.activeAccount else { return }
+
+        let isGlobalSearch = isSearching && searchScope == .entireDrive
+        let explicitFolderName: String?
+        if isGlobalSearch || currentFolder.id == "root" {
+            explicitFolderName = nil
+        } else {
+            explicitFolderName = currentFolder.name
+        }
+
+        let matchingSubs: [DriveItem]
+        if isGlobalSearch {
+            matchingSubs = []
+        } else {
+            let folderSource = isSearching ? (preSearchSnapshot?.items ?? rawLoadedItems) : rawLoadedItems
+            let subItems = folderSource.filter { $0.isSubtitle }
+            matchingSubs = ExternalSubtitleManager.shared.matchingSubtitles(for: item, in: subItems)
+        }
+
+        let result = OfflineDownloadManager.shared.enqueueDownload(
+            item: item,
+            accountId: activeAccount.accountId,
+            explicitFolderName: explicitFolderName,
+            matchingSubtitles: matchingSubs
+        )
+
+        switch result {
+        case .enqueued(let folderName):
+            showStatusBanner("Mengunduh ke folder \(folderName)...")
+        case .alreadyDownloaded:
+            showStatusBanner("Video sudah tersimpan di tab Unduhan.")
+        case .alreadyInProgress:
+            showStatusBanner("Video ini sedang dalam antrean unduhan.")
+        case .resumed:
+            showStatusBanner("Melanjutkan unduhan...")
+        case .insufficientStorage(let requiredBytes, let availableBytes):
+            errorMessage = "Ruang penyimpanan iPhone tidak cukup. Butuh \(AppPreferences.formatByteCount(requiredBytes)), tersisa \(AppPreferences.formatByteCount(availableBytes))."
+        }
+    }
+
+    private func showStatusBanner(_ message: String) {
+        statusBannerHideWorkItem?.cancel()
+        statusBannerMessage = message
+        let work = DispatchWorkItem { [weak self] in
+            self?.statusBannerMessage = nil
+        }
+        statusBannerHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
     }
 
     // MARK: - Private Search & Cache Helpers
@@ -514,6 +579,26 @@ final class DriveBrowserViewModel: ObservableObject {
             startAt: startAt,
             initialDuration: initialDuration,
             playlistLoader: playlistLoader
+        )
+        presenter.present(playerVC, animated: true)
+    }
+
+    private func presentLocalVideoPlayer(localItem: OfflineDownloadItem, toastMessage: String?) {
+        guard let presenter = Self.topViewController() else { return }
+        let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: localItem.id)
+        let startAt = (savedRecord?.isWatched == true) ? 0 : (savedRecord?.position ?? 0)
+        let initialDuration = (savedRecord?.duration ?? 0) > 0
+            ? (savedRecord?.duration ?? 0)
+            : (localItem.durationSeconds ?? 0)
+        let playlist = OfflineDownloadManager.shared.playlistForItem(localItem)
+
+        let playerVC = VideoPlayerViewController(
+            localItem: localItem,
+            localPlaylist: playlist,
+            renderer: .gpuNext,
+            startAt: startAt,
+            initialDuration: initialDuration,
+            initialToastMessage: toastMessage
         )
         presenter.present(playerVC, animated: true)
     }
