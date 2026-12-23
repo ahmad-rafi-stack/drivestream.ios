@@ -329,16 +329,28 @@ struct DriveBrowserView: View {
             ForEach(viewModel.items) { item in
                 let downloadItem = item.isVideo ? downloadManager.existingItem(forAccountId: activeAccountId, fileId: item.effectiveId) : nil
                 let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
-                Button(action: {
-                    viewModel.handleItemTap(item)
-                }) {
-                    DriveListRowView(
-                        item: item,
-                        accountId: activeAccountId,
-                        watchRecord: record,
-                        downloadStatus: downloadItem?.status,
-                        thumbRevision: thumbCache.revision
-                    )
+                HStack(spacing: 8) {
+                    Button(action: {
+                        viewModel.handleItemTap(item)
+                    }) {
+                        DriveListRowView(
+                            item: item,
+                            accountId: activeAccountId,
+                            watchRecord: record,
+                            thumbRevision: thumbCache.revision
+                        )
+                    }
+                    .buttonStyle(PlainButtonStyle())
+
+                    if item.isVideo {
+                        DriveDownloadCircleButton(
+                            downloadItem: downloadItem,
+                            onDownload: { viewModel.downloadVideo(item) },
+                            onPause: { id in downloadManager.pauseDownload(id: id) },
+                            onResume: { id in downloadManager.resumeDownload(id: id) },
+                            onPlayOffline: { viewModel.handleItemTap(item) }
+                        )
+                    }
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     if item.isFolder {
@@ -512,7 +524,6 @@ private struct DriveListRowView: View {
     let item: DriveItem
     let accountId: String
     let watchRecord: WatchRecord?
-    let downloadStatus: OfflineDownloadStatus?
     let thumbRevision: Int
 
     var body: some View {
@@ -558,16 +569,10 @@ private struct DriveListRowView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(.secondary)
                         }
-                        if let dlStatus = downloadStatus {
-                            if dlStatus.isCompleted {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundColor(.green)
-                            } else if dlStatus.isActiveOrQueued {
-                                Image(systemName: "arrow.down.circle")
-                                    .font(.caption2)
-                                    .foregroundColor(.blue)
-                            }
+                        if let rec = watchRecord, rec.isWatched {
+                            Text("Selesai")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.green)
                         }
                     }
                 }
@@ -581,11 +586,7 @@ private struct DriveListRowView: View {
 
             Spacer(minLength: 4)
 
-            if let rec = watchRecord, rec.isWatched {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundColor(.green)
-            } else if item.isFolder {
+            if item.isFolder {
                 Image(systemName: "chevron.right")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -594,6 +595,107 @@ private struct DriveListRowView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 3)
         .contentShape(Rectangle())
+    }
+}
+
+private struct DriveDownloadCircleButton: View {
+    let downloadItem: OfflineDownloadItem?
+    let onDownload: () -> Void
+    let onPause: (String) -> Void
+    let onResume: (String) -> Void
+    let onPlayOffline: () -> Void
+
+    var body: some View {
+        Button(action: handleTap) {
+            ZStack {
+                if let item = downloadItem {
+                    switch item.status {
+                    case .completed:
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+
+                    case .downloading:
+                        Circle()
+                            .stroke(Color.accentColor.opacity(0.25), lineWidth: 2.5)
+                            .frame(width: 28, height: 28)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(max(0.04, item.progressFraction)))
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.accentColor)
+
+                    case .queued:
+                        Circle()
+                            .stroke(Color.accentColor.opacity(0.35), lineWidth: 2)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "clock")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.accentColor)
+
+                    case .paused:
+                        Circle()
+                            .stroke(Color.accentColor, lineWidth: 2)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.accentColor)
+                            .offset(x: 1)
+
+                    case .failed:
+                        Circle()
+                            .fill(Color.red.opacity(0.16))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.red)
+                    }
+                } else {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                }
+            }
+            .frame(width: 40, height: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(BorderlessButtonStyle())
+        .accessibilityLabel(accessibilityTitle)
+    }
+
+    private var accessibilityTitle: String {
+        guard let item = downloadItem else { return "Unduh ke lokal" }
+        switch item.status {
+        case .completed: return "Tersimpan lokal, putar offline"
+        case .downloading: return "Jeda unduhan"
+        case .queued: return "Dalam antrean, jeda unduhan"
+        case .paused: return "Lanjutkan unduhan"
+        case .failed: return "Coba lagi unduhan"
+        }
+    }
+
+    private func handleTap() {
+        guard let item = downloadItem else {
+            onDownload()
+            return
+        }
+        switch item.status {
+        case .completed:
+            onPlayOffline()
+        case .downloading, .queued:
+            onPause(item.id)
+        case .paused, .failed:
+            onResume(item.id)
+        }
     }
 }
 

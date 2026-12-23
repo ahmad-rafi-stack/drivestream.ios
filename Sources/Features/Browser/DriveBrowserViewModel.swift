@@ -252,7 +252,7 @@ final class DriveBrowserViewModel: ObservableObject {
         if isGlobalSearch || currentFolder.id == "root" {
             explicitFolderName = nil
         } else {
-            explicitFolderName = currentFolder.name
+            explicitFolderName = smartFolderDisplayName()
         }
 
         let matchingSubs: [DriveItem]
@@ -293,6 +293,56 @@ final class DriveBrowserViewModel: ObservableObject {
         }
         statusBannerHideWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
+    }
+
+    /// Resolves a smart 1-level folder name from `folderStack`.
+    /// Combines `<Parent> - <Current>` when the immediate folder name is generic (e.g. `Darker than Black › Season 1` -> `Darker than Black - Season 1`).
+    private func smartFolderDisplayName() -> String {
+        let current = currentFolder.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard folderStack.count >= 3 else { return current }
+        let parent = folderStack[folderStack.count - 2]
+        guard parent.id != "root" else { return current }
+        let parentName = parent.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !parentName.isEmpty, Self.isGenericSubfolderName(current) else {
+            return current
+        }
+        if current.localizedCaseInsensitiveContains(parentName) {
+            return current
+        }
+        return "\(parentName) - \(current)"
+    }
+
+    private static func isGenericSubfolderName(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+
+        let exactGenerics: Set<String> = [
+            "ova", "oad", "ona", "special", "specials", "movie", "movies",
+            "batch", "episode", "episodes", "bd", "bluray", "blu-ray",
+            "tv", "1080p", "720p", "480p", "sub indo", "subtitle", "dub",
+            "extras", "bonus", "ncop", "nced", "season", "part", "cour"
+        ]
+        if exactGenerics.contains(lower) {
+            return true
+        }
+
+        let patterns = [
+            #"^season\s*\d+[a-z]?$"#,
+            #"^s\d{1,2}$"#,
+            #"^part\s*\d+$"#,
+            #"^cour\s*\d+$"#,
+            #"^arc\s*\d+$"#,
+            #"^disc\s*\d+$"#,
+            #"^vol\.?\s*\d+$"#,
+            #"^ova\s*\d*$"#,
+            #"^bd\s*\d{3,4}p?$"#
+        ]
+        for pattern in patterns {
+            if lower.range(of: pattern, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Private Search & Cache Helpers
