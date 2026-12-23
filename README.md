@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.0.0-111827?style=flat-square" alt="v1.0.0" />
+  <img src="https://img.shields.io/badge/Version-v1.1.0-111827?style=flat-square" alt="v1.1.0" />
   <img src="https://img.shields.io/badge/iOS-15.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 15.0+" />
   <img src="https://img.shields.io/badge/Swift-5.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5.0" />
   <img src="https://img.shields.io/badge/Engine-MPVKit%20%2F%20libmpv-6C3483?style=flat-square" alt="MPVKit / libmpv" />
@@ -18,7 +18,7 @@
 
 ---
 
-## Fitur Utama (`v1.0.0`)
+## Fitur Utama (`v1.1.0`)
 
 ### Streaming Google Drive (MKV/MP4 + Subtitle Utuh)
 - Berbasis **MPVKit** (`libmpv` + `FFmpeg` + `libass` + `libplacebo` + `MoltenVK`) dengan akselerasi perangkat keras `hwdec=videotoolbox,videotoolbox-copy` dan renderer `vo=gpu-next`.
@@ -33,14 +33,23 @@
 - **Background memory trim & pengamanan RAM 3 GB:** memangkas demuxer cache (`8MiB`/`4MiB`), menonaktifkan output video (`vid=no`), dan mengosongkan cache memori gambar saat masuk background, menerima memory warning, maupun saat membuka pemutar video.
 - **Perlindungan berkas JSON korup (`JSONPersistenceGuard`):** otomatis mencadangkan berkas lokal yang korup ke `.corrupt.<timestamp>.json` (maks. 2 cadangan) dengan decoding toleran per-entri untuk `WatchRecord` agar riwayat tontonan tidak pernah tertimpa kosong.
 
-### Pemutar Video Modern
-- **Tampilan bersih & responsif (bebas haptic & bebas spinner bulat pengganggu):**
-  - Tombol **Play/Pause optimistis** tetap responsif kapan saja termasuk saat loading/buffering tanpa kedipan ikon.
-  - Ketuk ganda akumulatif sisi kiri/kanan (`-10s` / `+10s`, zona 30% / 40% / 30%).
-  - Tahan sisi kanan layar untuk mempercepat sementara ke **`2x`** (otomatis kembali ke kecepatan semula saat dilepas).
-  - Geser vertikal tepi kiri untuk **Kecerahan** (dengan **pemulihan kecerahan otomatis** saat keluar player) dan tepi kanan untuk **Volume**, dilengkapi **bar vertikal ramping gaya VLC** di pinggir layar serta **dukungan tombol volume fisik** via KVO `outputVolume` (otomatis unmute hanya saat volume dinaikkan).
-  - **Pinch-to-zoom 1x–4x** lengkap dengan **pan/geser 60fps** serta tombol **Fit / Fill**.
-- **Scrubber ramping 44pt anti-jumpback**, tombol **Episode Sebelumnya / Berikutnya** dalam satu folder, serta **memori preferensi track Audio & Subtitle per akun & per folder** (`FolderTrackPreferencesStore` dengan migrasi otomatis preferensi lama).
+### Pemutar Video Modern (Gaya VLC + Kontrol Penuh)
+- **Tata letak HUD bergaya VLC yang bersih (bebas haptic & bebas spinner bulat pengganggu):**
+  - Tombol **Play/Pause optimistis** tetap di tengah layar dan responsif kapan saja termasuk saat loading/buffering tanpa kedipan ikon.
+  - **Poster adegan terakhir `0 ms`** & durasi awal langsung tampil sebelum frame pertama terbuka.
+  - Indikator waktu berjalan (kiri) dan total durasi / sisa waktu (kanan, ketuk untuk toggle) tepat di atas scrubber.
+  - **Scrubber real-time tanpa suara robotik** (paused throttled keyframe preview + kapsul waktu melayang 60fps + exact seek saat dilepas).
+  - **Gestur geser horizontal kiri/kanan di tengah layar** untuk skip cepat tanpa membuka bar bawah, lengkap dengan kapsul delta angka gaya VLC (`+00:10`, `-01:15`, `+1:01:05`).
+  - Ketuk ganda akumulatif sisi kiri/kanan (`-00:10` / `+00:10`, zona 30% / 40% / 30%).
+  - Tahan sisi kanan layar untuk mempercepat sementara ke **`2x`** (ikon SF Symbol `forward.fill`, otomatis kembali ke kecepatan semula saat dilepas).
+  - Geser vertikal tepi kiri untuk **Kecerahan** (dengan **pemulihan kecerahan otomatis** saat keluar player) dan tepi kanan untuk **Volume Booster hingga `200%`** (`volume-max=200` dengan bar putih `0–100%` dan oranye/amber `101–200%`), lengkap dengan **dukungan tombol volume fisik** via KVO `outputVolume` (otomatis step-down boost saat Volume Turun & unmute hanya saat volume dinaikkan).
+  - **Pinch-to-zoom 1x–4x** & **pan/geser GPU 60fps** (`CGAffineTransform`), tombol **Fit / Fill**, dan rotasi Portrait ↔ Landscape mulus tanpa glitch pojok saat Playing maupun Paused.
+- **Menu Opsi `•••` bergaya VLC (`PlayerOptionsSheetViewController`):**
+  - **Filter Video GPU real-time:** Kecerahan, Kontras, Rona, Saturasi, dan Gamma (`-100...100`) + Reset & indikator aktif di tepi layar.
+  - **Gaya Subtitle + Pratinjau Langsung:** pilih warna teks, jenis font iOS, 4 gaya tepi (*Garis Tepi*, *Bayangan*, *Tepi + Bayangan*, *Tanpa Tepi*), ukuran (`60%–180%`), posisi vertikal dari bawah (`0–20%`), tebal (Bold), latar kotak gelap (`background-box`), dan opsi timpa gaya `.ass` (anime MKV).
+  - **Pengatur Waktu Tidur (Sleep Timer):** picker Jam & Menit, otomatis pause & mengizinkan layar mati saat waktu habis.
+  - **Pilih Babak (Chapters MKV):** daftar babak tertanam dengan sorotan babak aktif & exact seek 1-ketuk.
+- **Navigasi episode & memori track:** tombol **Episode Sebelumnya / Berikutnya** dalam satu folder, serta **memori preferensi track Audio & Subtitle per akun & per folder** (`FolderTrackPreferencesStore` dengan migrasi otomatis preferensi lama).
 
 ### Kunci Orientasi & Kunci Layar (Screen Lock)
 - **Pengunci Orientasi 3-mode (`OrientationLockManager`):** otomatis, kunci Portrait, atau kunci Landscape—tetap dapat masuk mode Landscape meskipun *Portrait Orientation Lock* sistem iOS sedang aktif.
@@ -48,7 +57,7 @@
 
 ### Multi-Akun, Beranda, Jelajah & Privasi
 - **Multi-Akun Google OAuth 2.0 PKCE (`drive.readonly`)** dengan penyimpanan token aman di **iOS Keychain** (`AfterFirstUnlockThisDeviceOnly`), isolasi cache per `accountId`, dan pembersihan total seluruh token, riwayat, sesi aktif, folder tersembunyi, preferensi track, serta cache saat akun dihapus.
-- **Tab Beranda (*Lanjutkan Menonton*) & Jelajah:** menampilkan riwayat tontonan terbaru beserta **thumbnail adegan terakhir** (`screenshot-raw` → JPEG `320px`) baik di Beranda maupun di Jelajah.
+- **Tab Beranda (*Lanjutkan Menonton*) & Jelajah:** menampilkan riwayat tontonan terbaru beserta **thumbnail adegan terakhir** (`screenshot-raw` → JPEG `320px`) baik di Beranda maupun di Jelajah, dilengkapi mode **Pilih** (multi-select hapus batch) dengan animasi 60fps tanpa disk I/O di main thread.
 - **Tab Jelajah bersih & tangguh:** menyaring hanya **Folder, Video, dan Foto** (menyembunyikan PDF/ZIP/RAR/SRT sambil tetap memuat subtitle otomatis), mendukung **Sembunyikan Folder**, tampilan Daftar/Grid lengkap dengan **tombol refresh khusus mode Grid** untuk iOS 15, toleran terhadap shortcut Drive rusak, pengurutan, dan **pencarian real-time** (debounce `380 ms`).
 - **Photo Viewer cepat 2 lapis:** pratinjau instan `=s1600` yang ditingkatkan ke decode `ImageIO` hingga `2048 px` (menghormati EXIF) dengan pembatasan decode paralel serta pembatalan prefetch saat memory warning.
 - **Diagnostik ringkas & aman privasi:** HUD diagnostik opsional di player serta ekspor log ringkas (level `warn` libmpv, maks. 1.500 baris terbaru) dengan penyensoran otomatis untuk token OAuth, header `Authorization`/`Bearer`, `code_verifier`, dan alamat email.
@@ -77,9 +86,9 @@ Sources/
 │   ├── Home/               # HomeView, HomeViewModel (Lanjutkan Menonton)
 │   ├── Browser/            # DriveBrowserView, DriveBrowserViewModel
 │   ├── Photo/              # PhotoPagerViewController, PhotoPageViewController
-│   ├── Player/             # VideoPlayerViewController, CustomScrubberControl, SeekRippleOverlayView,
-│   │                       # VerticalAdjustHUDView, ScreenLockOverlayView, ExternalSubtitleManager,
-│   │                       # FolderPlaylistLoader
+│   ├── Player/             # VideoPlayerViewController, PlayerOptionsSheetViewController,
+│   │                       # CustomScrubberControl, SeekRippleOverlayView, VerticalAdjustHUDView,
+│   │                       # ScreenLockOverlayView, ExternalSubtitleManager, FolderPlaylistLoader
 │   └── Settings/           # SettingsView, SettingsViewModel
 └── Resources/
     └── Assets.xcassets/    # AppIcon.appiconset
@@ -113,7 +122,7 @@ Proyek ini menggunakan **XcodeGen** (`project.yml`) dan workflow **GitHub Action
 ### 3. Jalankan Build IPA
 Workflow **`Build DriveStream IPA`** berjalan otomatis pada runner `macos-15` saat:
 - Anda menjalankannya secara manual dari tab **Actions → Build DriveStream IPA → Run workflow** (`workflow_dispatch`), atau
-- Anda melakukan push tag berawalan `v*` (misalnya `git tag v1.0.0 && git push origin v1.0.0`).
+- Anda melakukan push tag berawalan `v*` (misalnya `git tag v1.1.0 && git push origin v1.1.0`).
 
 Setelah selesai, segera unduh artefak **`DriveStream.ipa`** pada halaman ringkasan workflow (tersedia selama **1 hari**).
 
