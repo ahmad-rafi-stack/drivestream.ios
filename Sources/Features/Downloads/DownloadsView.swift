@@ -255,8 +255,10 @@ struct DownloadsView: View {
             placeholder: "Nama folder baru",
             confirmTitle: "Simpan"
         ) { newName in
-            if case .failure(let err) = downloadManager.renameFolder(fromSlug: folder.folderSlug, toNewDisplayName: newName) {
-                alertErrorMessage = err.localizedDescription
+            Task { @MainActor in
+                if case .failure(let err) = await downloadManager.renameFolder(fromSlug: folder.folderSlug, toNewDisplayName: newName) {
+                    alertErrorMessage = err.localizedDescription
+                }
             }
         }
     }
@@ -272,8 +274,10 @@ struct DownloadsView: View {
             placeholder: "Nama file baru",
             confirmTitle: "Simpan"
         ) { newName in
-            if case .failure(let err) = downloadManager.renameItem(id: item.id, toNewName: newName) {
-                alertErrorMessage = err.localizedDescription
+            Task { @MainActor in
+                if case .failure(let err) = await downloadManager.renameItem(id: item.id, toNewName: newName) {
+                    alertErrorMessage = err.localizedDescription
+                }
             }
         }
     }
@@ -502,8 +506,10 @@ private struct DownloadFolderDetailView: View {
             placeholder: "Nama file baru",
             confirmTitle: "Simpan"
         ) { newName in
-            if case .failure(let err) = downloadManager.renameItem(id: item.id, toNewName: newName) {
-                alertErrorMessage = err.localizedDescription
+            Task { @MainActor in
+                if case .failure(let err) = await downloadManager.renameItem(id: item.id, toNewName: newName) {
+                    alertErrorMessage = err.localizedDescription
+                }
             }
         }
     }

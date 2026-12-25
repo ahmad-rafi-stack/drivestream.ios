@@ -14,6 +14,7 @@ final class OfflineDownloadManager: ObservableObject {
     private static let freeSpaceSafetyMarginBytes: Int64 = 250 * 1024 * 1024 // 250 MiB safety floor
     private static let maxErrorBodyBytes = 16 * 1024
     private static let maxNetworkRetries = 3
+    private static let maxRangeResetAttempts = 2
 
     @Published private(set) var items: [OfflineDownloadItem] = []
 
@@ -83,6 +84,9 @@ final class OfflineDownloadManager: ObservableObject {
     private var indexHadCorruptLoad = false
     private var parentFolderNameCache: [String: String] = [:]
     private var pendingFolderResolutionIds: Set<String> = []
+    private var isRenaming = false
+    private var renamingFolderSlugsLower: Set<String> = []
+    private var renamingItemIds: Set<String> = []
     private var activeTransferTask: Task<Void, Never>?
     private var activeTransferItemId: String?
     private var activeTransferSessionBridge: ActiveHTTPTransfer?
@@ -189,15 +193,23 @@ final class OfflineDownloadManager: ObservableObject {
         let url = OfflineStorageRoot.downloadsDirectoryURL
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let capacity = values.volumeAvailableCapacityForImportantUsage,
-           capacity > 0 {
+           capacity >= 0 {
             return capacity
         }
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
            let capacity = values.volumeAvailableCapacity,
-           capacity > 0 {
+           capacity >= 0 {
             return Int64(capacity)
         }
         return nil
+    }
+
+    private var pendingRemainingBytes: Int64 {
+        items.reduce(Int64(0)) { acc, item in
+            guard item.status.isActiveOrQueued else { return acc }
+            let remaining = max(0, item.expectedBytes - item.downloadedBytes)
+            return acc + remaining
+        }
     }
 
     // MARK: - Enqueue & Controls
@@ -225,6 +237,14 @@ final class OfflineDownloadManager: ObservableObject {
             if existing.status.isActiveOrQueued {
                 return .alreadyInProgress
             }
+            if existing.status.isCompleted {
+                // Local file vanished from disk while index still marked .completed -> reset cleanly before re-queuing
+                updateItem(id: existing.id) {
+                    $0.status = .paused
+                    $0.downloadedBytes = 0
+                    $0.completedAt = nil
+                }
+            }
             // Item existed as paused/failed or missing file -> resume/retry cleanly
             resumeDownload(id: existing.id)
             return .resumed
@@ -232,7 +252,7 @@ final class OfflineDownloadManager: ObservableObject {
 
         let expectedBytes = max(0, item.size ?? 0)
         if expectedBytes > 0, let freeBytes = availableDeviceSpaceBytes() {
-            let needed = expectedBytes + Self.freeSpaceSafetyMarginBytes
+            let needed = expectedBytes + pendingRemainingBytes + Self.freeSpaceSafetyMarginBytes
             if freeBytes < needed {
                 return .insufficientStorage(requiredBytes: needed, availableBytes: freeBytes)
             }
@@ -427,7 +447,10 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     @discardableResult
-    func renameFolder(fromSlug oldSlug: String, toNewDisplayName rawNewName: String) -> Result<String, RenameError> {
+    func renameFolder(fromSlug oldSlug: String, toNewDisplayName rawNewName: String) async -> Result<String, RenameError> {
+        guard !isRenaming else {
+            return .failure(.downloadInProgress("Proses ubah nama lain sedang berlangsung. Coba sebentar lagi."))
+        }
         guard !oldSlug.isEmpty else {
             return .failure(.notFound)
         }
@@ -436,13 +459,21 @@ final class OfflineDownloadManager: ObservableObject {
             return .failure(.invalidName("Nama folder tidak valid atau kosong."))
         }
 
-        let matchingIndices = items.indices.filter { items[$0].folderSlug == oldSlug }
-        guard !matchingIndices.isEmpty else {
+        let matchingItems = items.filter { $0.folderSlug == oldSlug }
+        guard !matchingItems.isEmpty else {
             return .failure(.notFound)
         }
+        let matchingIds = Set(matchingItems.map { $0.id })
 
-        let hasActiveInOld = matchingIndices.contains { items[$0].status.isDownloading }
-        let hasActiveInTarget = items.contains { $0.folderSlug == sanitized.slug && $0.status.isDownloading }
+        let oldSlugLower = oldSlug.lowercased()
+        let newSlugLower = sanitized.slug.lowercased()
+
+        let hasActiveInOld = matchingItems.contains { $0.status.isDownloading }
+        let hasActiveInTarget = items.contains {
+            !$0.folderSlug.isEmpty &&
+            $0.folderSlug.lowercased() == newSlugLower &&
+            $0.status.isDownloading
+        }
         if hasActiveInOld || hasActiveInTarget {
             return .failure(.downloadInProgress("Jeda unduhan aktif di folder ini terlebih dahulu sebelum mengubah nama."))
         }
@@ -452,7 +483,7 @@ final class OfflineDownloadManager: ObservableObject {
 
         // Display-name-only update (slug unchanged)
         if newSlug == oldSlug {
-            for idx in matchingIndices {
+            for idx in items.indices where matchingIds.contains(items[idx].id) {
                 items[idx].folderDisplayName = newDisplay
             }
             persistIndexAsync()
@@ -460,29 +491,51 @@ final class OfflineDownloadManager: ObservableObject {
         }
 
         // Case-insensitive same folder on APFS (e.g. "naruto" -> "Naruto")
-        let isCaseOnlyFolderRename = (newSlug.lowercased() == oldSlug.lowercased())
+        let isCaseOnlyFolderRename = (newSlugLower == oldSlugLower)
         let rootURL = OfflineStorageRoot.downloadsDirectoryURL
         let oldDirURL = rootURL.appendingPathComponent(oldSlug, isDirectory: true)
         let newDirURL = rootURL.appendingPathComponent(newSlug, isDirectory: true)
 
         if isCaseOnlyFolderRename {
-            let moveError: String? = ioQueue.sync { [fileManager] in
-                guard fileManager.fileExists(atPath: oldDirURL.path) else { return nil }
-                let tempDirURL = rootURL.appendingPathComponent(".rename_\(UUID().uuidString)", isDirectory: true)
-                do {
-                    try fileManager.moveItem(at: oldDirURL, to: tempDirURL)
-                    try fileManager.moveItem(at: tempDirURL, to: newDirURL)
-                    OfflineStorageRoot.ensureDirectoryExcludedFromBackup(newDirURL)
-                    return nil
-                } catch {
-                    return "Gagal mengubah nama folder: \(error.localizedDescription)"
+            isRenaming = true
+            renamingFolderSlugsLower = [oldSlugLower]
+            renamingItemIds = matchingIds
+            defer {
+                isRenaming = false
+                renamingFolderSlugsLower.removeAll()
+                renamingItemIds.removeAll()
+                startNextQueuedIfIdle()
+            }
+
+            let moveError: String? = await withCheckedContinuation { continuation in
+                ioQueue.async { [fileManager] in
+                    guard fileManager.fileExists(atPath: oldDirURL.path) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let tempDirURL = rootURL.appendingPathComponent(".rename_\(UUID().uuidString)", isDirectory: true)
+                    var movedToTemp = false
+                    do {
+                        try fileManager.moveItem(at: oldDirURL, to: tempDirURL)
+                        movedToTemp = true
+                        try fileManager.moveItem(at: tempDirURL, to: newDirURL)
+                        OfflineStorageRoot.ensureDirectoryExcludedFromBackup(newDirURL)
+                        continuation.resume(returning: nil)
+                    } catch {
+                        if movedToTemp &&
+                            fileManager.fileExists(atPath: tempDirURL.path) &&
+                            !fileManager.fileExists(atPath: oldDirURL.path) {
+                            try? fileManager.moveItem(at: tempDirURL, to: oldDirURL)
+                        }
+                        continuation.resume(returning: "Gagal mengubah nama folder: \(error.localizedDescription)")
+                    }
                 }
             }
             if let err = moveError {
                 return .failure(.fileSystemError(err))
             }
 
-            for idx in matchingIndices {
+            for idx in items.indices where matchingIds.contains(items[idx].id) {
                 items[idx].folderDisplayName = newDisplay
                 items[idx].folderSlug = newSlug
                 let fileNameOnly = (items[idx].relativeFilePath as NSString).lastPathComponent
@@ -499,15 +552,32 @@ final class OfflineDownloadManager: ObservableObject {
             return .success(newDisplay)
         }
 
-        // Different slug (move/merge files cleanly into newDirURL)
-        var reservedLowerPaths = Set(
-            items
-                .filter { $0.folderSlug != oldSlug }
-                .map { $0.relativeFilePath.lowercased() }
-        )
+        // Different slug (move/merge files cleanly into canonical APFS target directory)
+        let existingTargetItems = items.filter {
+            !matchingIds.contains($0.id) &&
+            !$0.folderSlug.isEmpty &&
+            $0.folderSlug.lowercased() == newSlugLower
+        }
+        let existingTargetIds = Set(existingTargetItems.map { $0.id })
+        let canonicalSlug = existingTargetItems.first?.folderSlug ?? newSlug
+        let canonicalDisplay: String
+        if let existingFirst = existingTargetItems.first, !existingFirst.folderDisplayName.isEmpty {
+            canonicalDisplay = existingFirst.folderDisplayName
+        } else {
+            canonicalDisplay = newDisplay
+        }
+        let targetDirURL = rootURL.appendingPathComponent(canonicalSlug, isDirectory: true)
+
+        var reservedLowerPaths = Set<String>()
+        for item in items where !matchingIds.contains(item.id) {
+            reservedLowerPaths.insert(item.relativeFilePath.lowercased())
+            for subRel in item.sidecarSubtitleRelativePaths {
+                reservedLowerPaths.insert(subRel.lowercased())
+            }
+        }
 
         struct PlannedMove {
-            let itemIndex: Int
+            let itemId: String
             let oldVideoURL: URL
             let newVideoURL: URL
             let newRelVideoPath: String
@@ -518,23 +588,22 @@ final class OfflineDownloadManager: ObservableObject {
         }
 
         var plans: [PlannedMove] = []
-        for idx in matchingIndices {
-            let item = items[idx]
+        for item in matchingItems {
             let videoBaseName = (item.relativeFilePath as NSString).lastPathComponent
             let uniqueVideoRel = Self.nextUniqueRelativePath(
-                folderSlug: newSlug,
+                folderSlug: canonicalSlug,
                 fileName: videoBaseName,
                 reservedLowerPaths: &reservedLowerPaths,
                 fileManager: fileManager
             )
             let partBaseName = (item.relativePartPath as NSString).lastPathComponent
-            let newRelPart = "\(newSlug)/\(partBaseName)"
+            let newRelPart = "\(canonicalSlug)/\(partBaseName)"
 
             var subMoves: [(oldURL: URL, newURL: URL, newRelPath: String)] = []
             for oldSubRel in item.sidecarSubtitleRelativePaths {
                 let subBaseName = (oldSubRel as NSString).lastPathComponent
                 let newSubRel = Self.nextUniqueRelativePath(
-                    folderSlug: newSlug,
+                    folderSlug: canonicalSlug,
                     fileName: subBaseName,
                     reservedLowerPaths: &reservedLowerPaths,
                     fileManager: fileManager
@@ -547,7 +616,7 @@ final class OfflineDownloadManager: ObservableObject {
             }
 
             plans.append(PlannedMove(
-                itemIndex: idx,
+                itemId: item.id,
                 oldVideoURL: item.localFileURL,
                 newVideoURL: rootURL.appendingPathComponent(uniqueVideoRel),
                 newRelVideoPath: uniqueVideoRel,
@@ -558,32 +627,59 @@ final class OfflineDownloadManager: ObservableObject {
             ))
         }
 
-        let moveError: String? = ioQueue.sync { [fileManager] in
-            OfflineStorageRoot.ensureDirectoryExcludedFromBackup(newDirURL)
-            do {
-                for plan in plans {
-                    if fileManager.fileExists(atPath: plan.oldVideoURL.path) {
-                        try fileManager.moveItem(at: plan.oldVideoURL, to: plan.newVideoURL)
-                        OfflineStorageRoot.markFileExcludedFromBackup(plan.newVideoURL)
-                    }
-                    if fileManager.fileExists(atPath: plan.oldPartURL.path) {
-                        if fileManager.fileExists(atPath: plan.newPartURL.path) {
-                            try? fileManager.removeItem(at: plan.newPartURL)
+        isRenaming = true
+        renamingFolderSlugsLower = [oldSlugLower, canonicalSlug.lowercased()]
+        renamingItemIds = matchingIds.union(existingTargetIds)
+        defer {
+            isRenaming = false
+            renamingFolderSlugsLower.removeAll()
+            renamingItemIds.removeAll()
+            startNextQueuedIfIdle()
+        }
+
+        let moveError: String? = await withCheckedContinuation { continuation in
+            ioQueue.async { [fileManager] in
+                let targetExistedBefore = fileManager.fileExists(atPath: targetDirURL.path)
+                OfflineStorageRoot.ensureDirectoryExcludedFromBackup(targetDirURL)
+                var completedMoves: [(from: URL, to: URL)] = []
+                do {
+                    for plan in plans {
+                        if fileManager.fileExists(atPath: plan.oldVideoURL.path) {
+                            try fileManager.moveItem(at: plan.oldVideoURL, to: plan.newVideoURL)
+                            completedMoves.append((from: plan.oldVideoURL, to: plan.newVideoURL))
+                            OfflineStorageRoot.markFileExcludedFromBackup(plan.newVideoURL)
                         }
-                        try fileManager.moveItem(at: plan.oldPartURL, to: plan.newPartURL)
-                        OfflineStorageRoot.markFileExcludedFromBackup(plan.newPartURL)
+                        if fileManager.fileExists(atPath: plan.oldPartURL.path) {
+                            if fileManager.fileExists(atPath: plan.newPartURL.path) {
+                                try? fileManager.removeItem(at: plan.newPartURL)
+                            }
+                            try fileManager.moveItem(at: plan.oldPartURL, to: plan.newPartURL)
+                            completedMoves.append((from: plan.oldPartURL, to: plan.newPartURL))
+                            OfflineStorageRoot.markFileExcludedFromBackup(plan.newPartURL)
+                        }
+                        for sub in plan.subMoves where fileManager.fileExists(atPath: sub.oldURL.path) {
+                            try fileManager.moveItem(at: sub.oldURL, to: sub.newURL)
+                            completedMoves.append((from: sub.oldURL, to: sub.newURL))
+                            OfflineStorageRoot.markFileExcludedFromBackup(sub.newURL)
+                        }
                     }
-                    for sub in plan.subMoves where fileManager.fileExists(atPath: sub.oldURL.path) {
-                        try fileManager.moveItem(at: sub.oldURL, to: sub.newURL)
-                        OfflineStorageRoot.markFileExcludedFromBackup(sub.newURL)
+                    if let remaining = try? fileManager.contentsOfDirectory(atPath: oldDirURL.path), remaining.isEmpty {
+                        try? fileManager.removeItem(at: oldDirURL)
                     }
+                    continuation.resume(returning: nil)
+                } catch {
+                    for move in completedMoves.reversed() {
+                        if fileManager.fileExists(atPath: move.to.path) && !fileManager.fileExists(atPath: move.from.path) {
+                            try? fileManager.moveItem(at: move.to, to: move.from)
+                        }
+                    }
+                    if !targetExistedBefore,
+                       let remaining = try? fileManager.contentsOfDirectory(atPath: targetDirURL.path),
+                       remaining.isEmpty {
+                        try? fileManager.removeItem(at: targetDirURL)
+                    }
+                    continuation.resume(returning: "Gagal memindahkan berkas folder: \(error.localizedDescription)")
                 }
-                if let remaining = try? fileManager.contentsOfDirectory(atPath: oldDirURL.path), remaining.isEmpty {
-                    try? fileManager.removeItem(at: oldDirURL)
-                }
-                return nil
-            } catch {
-                return "Gagal memindahkan berkas folder: \(error.localizedDescription)"
             }
         }
         if let err = moveError {
@@ -591,24 +687,39 @@ final class OfflineDownloadManager: ObservableObject {
         }
 
         for plan in plans {
-            let idx = plan.itemIndex
-            items[idx].folderDisplayName = newDisplay
-            items[idx].folderSlug = newSlug
+            guard let idx = items.firstIndex(where: { $0.id == plan.itemId }) else { continue }
+            items[idx].folderDisplayName = canonicalDisplay
+            items[idx].folderSlug = canonicalSlug
             items[idx].relativeFilePath = plan.newRelVideoPath
             items[idx].relativePartPath = plan.newRelPartPath
             items[idx].sidecarSubtitleRelativePaths = plan.subMoves.map { $0.newRelPath }
         }
-        // Keep display name consistent if merged into an existing folder with same slug
-        for idx in items.indices where items[idx].folderSlug == newSlug {
-            items[idx].folderDisplayName = newDisplay
+        // Keep slug & display name unified across all case-matching items in the merged folder
+        let canonicalLower = canonicalSlug.lowercased()
+        for idx in items.indices where !items[idx].folderSlug.isEmpty && items[idx].folderSlug.lowercased() == canonicalLower {
+            items[idx].folderDisplayName = canonicalDisplay
+            if items[idx].folderSlug != canonicalSlug {
+                items[idx].folderSlug = canonicalSlug
+                let fileNameOnly = (items[idx].relativeFilePath as NSString).lastPathComponent
+                items[idx].relativeFilePath = "\(canonicalSlug)/\(fileNameOnly)"
+                let partNameOnly = (items[idx].relativePartPath as NSString).lastPathComponent
+                items[idx].relativePartPath = "\(canonicalSlug)/\(partNameOnly)"
+                items[idx].sidecarSubtitleRelativePaths = items[idx].sidecarSubtitleRelativePaths.map { rel in
+                    let subName = (rel as NSString).lastPathComponent
+                    return "\(canonicalSlug)/\(subName)"
+                }
+            }
         }
         persistIndexAsync()
-        DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(newDisplay)' (\(plans.count) item(s))")
-        return .success(newDisplay)
+        DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(canonicalDisplay)' (\(plans.count) item(s))")
+        return .success(canonicalDisplay)
     }
 
     @discardableResult
-    func renameItem(id: String, toNewName rawNewName: String) -> Result<String, RenameError> {
+    func renameItem(id: String, toNewName rawNewName: String) async -> Result<String, RenameError> {
+        guard !isRenaming else {
+            return .failure(.downloadInProgress("Proses ubah nama lain sedang berlangsung. Coba sebentar lagi."))
+        }
         guard let idx = items.firstIndex(where: { $0.id == id }) else {
             return .failure(.notFound)
         }
@@ -654,29 +765,57 @@ final class OfflineDownloadManager: ObservableObject {
         }
 
         let newURL = OfflineStorageRoot.downloadsDirectoryURL.appendingPathComponent(newRelPath)
-        let moveError: String? = ioQueue.sync { [fileManager] in
-            guard fileManager.fileExists(atPath: oldURL.path) else { return nil }
-            do {
-                if isCaseOnlyFileRename {
-                    let tempURL = oldURL.deletingLastPathComponent().appendingPathComponent(".rename_\(UUID().uuidString)")
-                    try fileManager.moveItem(at: oldURL, to: tempURL)
-                    try fileManager.moveItem(at: tempURL, to: newURL)
-                } else {
-                    try fileManager.moveItem(at: oldURL, to: newURL)
+
+        isRenaming = true
+        renamingItemIds = [item.id]
+        if !item.folderSlug.isEmpty {
+            renamingFolderSlugsLower = [item.folderSlug.lowercased()]
+        }
+        defer {
+            isRenaming = false
+            renamingItemIds.removeAll()
+            renamingFolderSlugsLower.removeAll()
+            startNextQueuedIfIdle()
+        }
+
+        let moveError: String? = await withCheckedContinuation { continuation in
+            ioQueue.async { [fileManager] in
+                guard fileManager.fileExists(atPath: oldURL.path) else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                OfflineStorageRoot.markFileExcludedFromBackup(newURL)
-                return nil
-            } catch {
-                return "Gagal mengubah nama file: \(error.localizedDescription)"
+                var movedTempURL: URL?
+                do {
+                    if isCaseOnlyFileRename {
+                        let tempURL = oldURL.deletingLastPathComponent().appendingPathComponent(".rename_\(UUID().uuidString)")
+                        try fileManager.moveItem(at: oldURL, to: tempURL)
+                        movedTempURL = tempURL
+                        try fileManager.moveItem(at: tempURL, to: newURL)
+                    } else {
+                        try fileManager.moveItem(at: oldURL, to: newURL)
+                    }
+                    OfflineStorageRoot.markFileExcludedFromBackup(newURL)
+                    continuation.resume(returning: nil)
+                } catch {
+                    if let tempURL = movedTempURL,
+                       fileManager.fileExists(atPath: tempURL.path),
+                       !fileManager.fileExists(atPath: oldURL.path) {
+                        try? fileManager.moveItem(at: tempURL, to: oldURL)
+                    }
+                    continuation.resume(returning: "Gagal mengubah nama file: \(error.localizedDescription)")
+                }
             }
         }
         if let err = moveError {
             return .failure(.fileSystemError(err))
         }
 
+        guard let currentIdx = items.firstIndex(where: { $0.id == id }) else {
+            return .failure(.notFound)
+        }
         let finalFileName = (newRelPath as NSString).lastPathComponent
-        items[idx].fileName = finalFileName
-        items[idx].relativeFilePath = newRelPath
+        items[currentIdx].fileName = finalFileName
+        items[currentIdx].relativeFilePath = newRelPath
         persistIndexAsync()
 
         ActiveSessionStore.shared.updateWatchRecordFileName(
@@ -738,7 +877,7 @@ final class OfflineDownloadManager: ObservableObject {
 
         guard let name = resolvedName,
               let idx = items.firstIndex(where: { $0.id == downloadId }),
-              items[idx].status == .queued else {
+              (items[idx].status == .queued || (items[idx].status == .paused && items[idx].downloadedBytes == 0)) else {
             return
         }
 
@@ -761,9 +900,14 @@ final class OfflineDownloadManager: ObservableObject {
 
     private func startNextQueuedIfIdle() {
         guard activeTransferItemId == nil, activeTransferTask == nil else { return }
-        // FIFO order: oldest queued item first (excluding items still resolving parent folder name)
+        // FIFO order: oldest queued item first (excluding items still resolving parent folder or inside a folder being renamed)
         guard let nextItem = items
-            .filter({ $0.status == .queued && !pendingFolderResolutionIds.contains($0.id) })
+            .filter({
+                $0.status == .queued &&
+                !pendingFolderResolutionIds.contains($0.id) &&
+                !renamingItemIds.contains($0.id) &&
+                ($0.folderSlug.isEmpty || !renamingFolderSlugsLower.contains($0.folderSlug.lowercased()))
+            })
             .sorted(by: { $0.createdAt < $1.createdAt })
             .first else {
             endBackgroundTaskIfNeeded()
@@ -822,6 +966,7 @@ final class OfflineDownloadManager: ObservableObject {
         var authRetriedForAttempt = false
         let backoffNanoseconds: [UInt64] = [1_000_000_000, 2_000_000_000, 4_000_000_000]
         var networkAttempt = 0
+        var rangeResetAttempts = 0
 
         while !Task.isCancelled {
             guard let current = items.first(where: { $0.id == downloadId }),
@@ -901,7 +1046,7 @@ final class OfflineDownloadManager: ObservableObject {
                     finalURL: latest.localFileURL,
                     finalBytes: finalBytes
                 )
-                if !finalized {
+                if !finalized && items.contains(where: { $0.id == downloadId }) {
                     failDownload(id: downloadId, message: "Gagal menyimpan file ke penyimpanan lokal.")
                 }
                 return
@@ -945,9 +1090,14 @@ final class OfflineDownloadManager: ObservableObject {
                         finalURL: latest.localFileURL,
                         finalBytes: currentSize
                     )
-                    if !finalized {
+                    if !finalized && items.contains(where: { $0.id == downloadId }) {
                         failDownload(id: downloadId, message: "Gagal menyimpan file ke penyimpanan lokal.")
                     }
+                    return
+                }
+                rangeResetAttempts += 1
+                if rangeResetAttempts > Self.maxRangeResetAttempts {
+                    failDownload(id: downloadId, message: "Ukuran file di server tidak cocok untuk dilanjutkan (HTTP 416).")
                     return
                 }
                 // Truncate mismatched .part and restart cleanly from byte 0
@@ -1027,7 +1177,7 @@ final class OfflineDownloadManager: ObservableObject {
         if !snapshot.pendingSubtitles.isEmpty {
             let folderDir = finalURL.deletingLastPathComponent()
             for sub in snapshot.pendingSubtitles {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, items.contains(where: { $0.id == downloadId }) else { break }
                 let safeSubName = OfflineStorageRoot.sanitizeFileName(sub.fileName, fallbackExt: "srt")
                 let subDestURL = folderDir.appendingPathComponent(safeSubName)
                 do {
@@ -1036,6 +1186,19 @@ final class OfflineDownloadManager: ObservableObject {
                         fileId: sub.fileId,
                         destinationURL: subDestURL
                     )
+                    guard !Task.isCancelled, items.contains(where: { $0.id == downloadId }) else {
+                        ioQueue.async { [fileManager] in
+                            if fileManager.fileExists(atPath: subDestURL.path) {
+                                try? fileManager.removeItem(at: subDestURL)
+                            }
+                            if let contents = try? fileManager.contentsOfDirectory(atPath: folderDir.path),
+                               contents.isEmpty,
+                               folderDir.standardizedFileURL.path != OfflineStorageRoot.downloadsDirectoryURL.standardizedFileURL.path {
+                                try? fileManager.removeItem(at: folderDir)
+                            }
+                        }
+                        break
+                    }
                     OfflineStorageRoot.markFileExcludedFromBackup(subDestURL)
                     let relPath = snapshot.folderSlug.isEmpty
                         ? safeSubName
@@ -1052,6 +1215,8 @@ final class OfflineDownloadManager: ObservableObject {
                 }
             }
         }
+
+        guard items.contains(where: { $0.id == downloadId }) else { return false }
 
         let actualSize = max(finalBytes, Self.fileSize(at: finalURL, fileManager: fileManager))
         updateItem(id: downloadId) { item in
@@ -1108,19 +1273,41 @@ final class OfflineDownloadManager: ObservableObject {
     private func beginBackgroundTaskIfNeeded() {
         guard backgroundTaskId == .invalid else { return }
         backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "DriveStreamOfflineDownload") { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                if let activeId = self.activeTransferItemId {
-                    DiagnosticLogger.shared.log(
-                        .info,
-                        category: "Downloads",
-                        "Background time expiring -> pausing active download safely to preserve .part file"
-                    )
-                    self.pauseDownload(id: activeId)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    self.pauseActiveForBackgroundExpiration()
+                    self.endBackgroundTaskIfNeeded()
                 }
-                self.endBackgroundTaskIfNeeded()
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        guard let self = self else { return }
+                        self.pauseActiveForBackgroundExpiration()
+                        self.endBackgroundTaskIfNeeded()
+                    }
+                }
             }
         }
+    }
+
+    private func pauseActiveForBackgroundExpiration() {
+        if let activeId = activeTransferItemId,
+           let idx = items.firstIndex(where: { $0.id == activeId }),
+           items[idx].status == .downloading {
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "Downloads",
+                "Background time expiring -> pausing active download safely to preserve .part file"
+            )
+            items[idx].status = .paused
+        }
+        activeTransferSessionBridge?.cancel()
+        activeTransferSessionBridge = nil
+        activeTransferTask?.cancel()
+        activeTransferTask = nil
+        activeTransferItemId = nil
+        persistIndexSync()
     }
 
     private func endBackgroundTaskIfNeeded() {
@@ -1204,6 +1391,89 @@ final class OfflineDownloadManager: ObservableObject {
         if mutated {
             persistIndexAsync()
         }
+
+        // Sweep orphaned .part_* / .rename_* temp artifacts left by crashes, jetsam, or interrupted deletes.
+        if !indexHadCorruptLoad {
+            let referencedPaths = Set(items.flatMap { item -> [String] in
+                [item.partFileURL.standardizedFileURL.path, item.localFileURL.standardizedFileURL.path]
+                    + item.localSubtitleURLs.map { $0.standardizedFileURL.path }
+            })
+            let referencedFolderSlugsLower = Set(
+                items.compactMap { $0.folderSlug.isEmpty ? nil : $0.folderSlug.lowercased() }
+            )
+            let rootURL = OfflineStorageRoot.downloadsDirectoryURL
+            ioQueue.async { [fileManager] in
+                Self.sweepOrphanTempArtifacts(
+                    in: rootURL,
+                    referencedPaths: referencedPaths,
+                    referencedFolderSlugsLower: referencedFolderSlugsLower,
+                    fileManager: fileManager
+                )
+            }
+        }
+    }
+
+    nonisolated private static func sweepOrphanTempArtifacts(
+        in rootURL: URL,
+        referencedPaths: Set<String>,
+        referencedFolderSlugsLower: Set<String>,
+        fileManager: FileManager
+    ) {
+        guard let topEntries = try? fileManager.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return
+        }
+
+        var removedCount = 0
+        for entry in topEntries {
+            let name = entry.lastPathComponent
+            let stdPath = entry.standardizedFileURL.path
+            if name.hasPrefix(".part_") || name.hasPrefix(".rename_") {
+                if !referencedPaths.contains(stdPath) {
+                    if (try? fileManager.removeItem(at: entry)) != nil {
+                        removedCount += 1
+                    }
+                }
+                continue
+            }
+
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            guard isDir else { continue }
+
+            if let subEntries = try? fileManager.contentsOfDirectory(
+                at: entry,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) {
+                for sub in subEntries {
+                    let subName = sub.lastPathComponent
+                    if subName.hasPrefix(".part_") || subName.hasPrefix(".rename_") {
+                        if !referencedPaths.contains(sub.standardizedFileURL.path) {
+                            if (try? fileManager.removeItem(at: sub)) != nil {
+                                removedCount += 1
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !referencedFolderSlugsLower.contains(name.lowercased()),
+               let remaining = try? fileManager.contentsOfDirectory(atPath: entry.path),
+               remaining.isEmpty {
+                try? fileManager.removeItem(at: entry)
+            }
+        }
+
+        if removedCount > 0 {
+            DiagnosticLogger.shared.log(
+                .info,
+                category: "Downloads",
+                "Swept \(removedCount) orphaned temp artifact(s) on launch"
+            )
+        }
     }
 
     // MARK: - Persistence (JSONPersistenceGuard + LossyDecodable)
@@ -1251,6 +1521,19 @@ final class OfflineDownloadManager: ObservableObject {
         indexHadCorruptLoad = false
         let snapshot = items
         persistenceQueue.async { [encoder, indexURL] in
+            if let data = try? encoder.encode(snapshot) {
+                try? data.write(to: indexURL, options: .atomic)
+            }
+        }
+    }
+
+    private func persistIndexSync() {
+        if indexHadCorruptLoad && items.isEmpty {
+            return
+        }
+        indexHadCorruptLoad = false
+        let snapshot = items
+        persistenceQueue.sync { [encoder, indexURL] in
             if let data = try? encoder.encode(snapshot) {
                 try? data.write(to: indexURL, options: .atomic)
             }
@@ -1338,11 +1621,12 @@ final class OfflineDownloadManager: ObservableObject {
                         cont.resume(returning: .cancelled)
                         return
                     }
-                    self.continuation = cont
-                    if self.isCancelledByCaller {
-                        self.finishOnce(with: .cancelled)
+                    if self.isCancelledByCaller || self.hasFinished {
+                        self.hasFinished = true
+                        cont.resume(returning: .cancelled)
                         return
                     }
+                    self.continuation = cont
                     self.startRequestOnIOQueue()
                 }
             }
@@ -1401,6 +1685,30 @@ final class OfflineDownloadManager: ObservableObject {
 
         func urlSession(
             _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            var mutableReq = request
+            if let originalRange = task.originalRequest?.value(forHTTPHeaderField: "Range") {
+                mutableReq.setValue(originalRange, forHTTPHeaderField: "Range")
+            }
+
+            let targetHost = request.url?.host?.lowercased() ?? ""
+            let isGoogleAPIs = (targetHost == "googleapis.com" || targetHost.hasSuffix(".googleapis.com"))
+            if isGoogleAPIs {
+                if let originalAuth = task.originalRequest?.value(forHTTPHeaderField: "Authorization") {
+                    mutableReq.setValue(originalAuth, forHTTPHeaderField: "Authorization")
+                }
+            } else {
+                mutableReq.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+            completionHandler(mutableReq)
+        }
+
+        func urlSession(
+            _ session: URLSession,
             dataTask: URLSessionDataTask,
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
@@ -1418,9 +1726,21 @@ final class OfflineDownloadManager: ObservableObject {
             responseStatusCode = http.statusCode
 
             if http.statusCode == 206 {
-                let parsedTotal = Self.parseTotalFromContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-                if let total = parsedTotal {
-                    expectedTotalBytes = total
+                if let parsed = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")) {
+                    if resumeOffset > 0 && parsed.start != resumeOffset {
+                        completionHandler(.cancel)
+                        finishOnce(with: .rangeNotSatisfiable)
+                        return
+                    }
+                    if let total = parsed.total, total > 0 {
+                        expectedTotalBytes = total
+                    } else if http.expectedContentLength > 0 {
+                        expectedTotalBytes = resumeOffset + http.expectedContentLength
+                    }
+                } else if resumeOffset > 0 {
+                    completionHandler(.cancel)
+                    finishOnce(with: .rangeNotSatisfiable)
+                    return
                 } else if http.expectedContentLength > 0 {
                     expectedTotalBytes = resumeOffset + http.expectedContentLength
                 }
@@ -1468,13 +1788,14 @@ final class OfflineDownloadManager: ObservableObject {
             guard !hasFinished, !isCancelledByCaller else { return }
 
             if responseStatusCode == 200 || responseStatusCode == 206 {
-                guard let handle = fileHandle else { return }
+                guard writeError == nil, let handle = fileHandle else { return }
                 do {
                     try handle.write(contentsOf: data)
                     bytesWritten += Int64(data.count)
                     onProgress(bytesWritten, expectedTotalBytes)
                 } catch {
                     writeError = "Penyimpanan penuh atau gagal menulis: \(error.localizedDescription)"
+                    closeFileHandleOnIOQueue()
                     dataTask.cancel()
                 }
             } else if errorBodyBuffer.count < Self.maxErrorBodyBytes {
@@ -1590,10 +1911,23 @@ final class OfflineDownloadManager: ObservableObject {
             cont?.resume(returning: outcome)
         }
 
-        private static func parseTotalFromContentRange(_ header: String?) -> Int64? {
-            guard let header = header, let slash = header.lastIndex(of: "/") else { return nil }
-            let totalStr = header[header.index(after: slash)...].trimmingCharacters(in: .whitespaces)
-            return Int64(totalStr)
+        private static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64?)? {
+            guard let header = header else { return nil }
+            let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+            let rangeSpec = trimmed.dropFirst(6).trimmingCharacters(in: .whitespaces)
+            let slashParts = rangeSpec.split(separator: "/", maxSplits: 1)
+            guard slashParts.count == 2 else { return nil }
+            let dashParts = slashParts[0].split(separator: "-", maxSplits: 1)
+            guard dashParts.count == 2,
+                  let start = Int64(dashParts[0].trimmingCharacters(in: .whitespaces)),
+                  let end = Int64(dashParts[1].trimmingCharacters(in: .whitespaces)),
+                  start >= 0, end >= start else {
+                return nil
+            }
+            let totalToken = slashParts[1].trimmingCharacters(in: .whitespaces)
+            let total: Int64? = (totalToken == "*") ? nil : Int64(totalToken)
+            return (start: start, end: end, total: total)
         }
 
         private static func parseDriveErrorReason(from data: Data) -> String? {
