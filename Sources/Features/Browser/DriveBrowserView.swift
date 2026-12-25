@@ -323,12 +323,24 @@ struct DriveBrowserView: View {
         }
     }
 
+    private func resolvedWatchRecord(
+        for item: DriveItem,
+        accountId: String,
+        downloadItem: OfflineDownloadItem?
+    ) -> WatchRecord? {
+        guard item.isVideo else { return nil }
+        if let dl = downloadItem, dl.status.isCompleted {
+            return downloadManager.resolvedWatchRecord(for: dl)
+        }
+        return sessionStore.loadWatchRecord(accountId: accountId, fileId: item.effectiveId)
+    }
+
     private var listView: some View {
         let activeAccountId = accountStore.activeAccount?.accountId ?? ""
         return List {
             ForEach(viewModel.items) { item in
                 let downloadItem = item.isVideo ? downloadManager.existingItem(forAccountId: activeAccountId, fileId: item.effectiveId) : nil
-                let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
+                let record = resolvedWatchRecord(for: item, accountId: activeAccountId, downloadItem: downloadItem)
                 HStack(spacing: 8) {
                     Button(action: {
                         viewModel.handleItemTap(item)
@@ -431,7 +443,7 @@ struct DriveBrowserView: View {
             LazyVGrid(columns: gridColumns, spacing: 12) {
                 ForEach(viewModel.items) { item in
                     let downloadItem = item.isVideo ? downloadManager.existingItem(forAccountId: activeAccountId, fileId: item.effectiveId) : nil
-                    let record = item.isVideo ? sessionStore.loadWatchRecord(accountId: activeAccountId, fileId: item.effectiveId) : nil
+                    let record = resolvedWatchRecord(for: item, accountId: activeAccountId, downloadItem: downloadItem)
                     Button(action: {
                         viewModel.handleItemTap(item)
                     }) {
@@ -619,17 +631,10 @@ private struct DriveDownloadCircleButton: View {
                             .foregroundColor(.white)
 
                     case .downloading:
-                        Circle()
-                            .stroke(Color.accentColor.opacity(0.25), lineWidth: 2.5)
-                            .frame(width: 28, height: 28)
-                        Circle()
-                            .trim(from: 0, to: CGFloat(max(0.04, item.progressFraction)))
-                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.accentColor)
+                        DriveDownloadingProgressRingView(
+                            itemId: item.id,
+                            fallbackFraction: item.progressFraction
+                        )
 
                     case .queued:
                         Circle()
@@ -695,6 +700,35 @@ private struct DriveDownloadCircleButton: View {
             onPause(item.id)
         case .paused, .failed:
             onResume(item.id)
+        }
+    }
+}
+
+private struct DriveDownloadingProgressRingView: View {
+    let itemId: String
+    let fallbackFraction: Double
+    @ObservedObject private var activeProgress = OfflineDownloadManager.shared.activeProgress
+
+    private var fraction: Double {
+        if let prog = activeProgress.current, prog.itemId == itemId {
+            return prog.progressFraction
+        }
+        return fallbackFraction
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.accentColor.opacity(0.25), lineWidth: 2.5)
+                .frame(width: 28, height: 28)
+            Circle()
+                .trim(from: 0, to: CGFloat(max(0.04, fraction)))
+                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: 28, height: 28)
+            Image(systemName: "pause.fill")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(.accentColor)
         }
     }
 }

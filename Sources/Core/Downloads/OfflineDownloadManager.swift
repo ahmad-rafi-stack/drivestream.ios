@@ -1,6 +1,46 @@
 import Foundation
 import UIKit
 
+/// Live transfer progress for the single currently downloading item.
+/// Published on a dedicated `ObservableObject` so 4.5x/s progress ticks never trigger
+/// full-tree SwiftUI re-renders across unrelated tabs or folder rows.
+struct ActiveDownloadProgress: Equatable {
+    let itemId: String
+    let downloadedBytes: Int64
+    let expectedBytes: Int64
+
+    var progressFraction: Double {
+        guard expectedBytes > 0 else { return 0.0 }
+        return max(0.0, min(1.0, Double(downloadedBytes) / Double(expectedBytes)))
+    }
+}
+
+@MainActor
+final class ActiveDownloadProgressStore: ObservableObject {
+    @Published private(set) var current: ActiveDownloadProgress?
+
+    func update(itemId: String, downloadedBytes: Int64, expectedBytes: Int64) {
+        let next = ActiveDownloadProgress(
+            itemId: itemId,
+            downloadedBytes: max(0, downloadedBytes),
+            expectedBytes: max(0, expectedBytes)
+        )
+        if current != next {
+            current = next
+        }
+    }
+
+    func clear(ifMatching itemId: String? = nil) {
+        if let target = itemId {
+            if current?.itemId == target {
+                current = nil
+            }
+        } else if current != nil {
+            current = nil
+        }
+    }
+}
+
 /// Private, low-memory offline video download manager for Google Drive files.
 /// - Streams chunks directly to disk `.part` files via `FileHandle` on a serial I/O queue (peak RAM < 1 MB).
 /// - Supports HTTP `Range` resume after pause, network loss, 401 OAuth token refresh, or app relaunch.
@@ -17,6 +57,9 @@ final class OfflineDownloadManager: ObservableObject {
     private static let maxRangeResetAttempts = 2
 
     @Published private(set) var items: [OfflineDownloadItem] = []
+
+    /// Volatile byte-progress publisher isolated from `@Published var items` (A10 60fps protection).
+    let activeProgress = ActiveDownloadProgressStore()
 
     /// Active + queued download count (used for tab badge).
     var activeDownloadCount: Int {
@@ -91,7 +134,6 @@ final class OfflineDownloadManager: ObservableObject {
     private var activeTransferItemId: String?
     private var activeTransferSessionBridge: ActiveHTTPTransfer?
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
-    private var lastProgressUIUpdateAt: CFTimeInterval = 0
 
     private init() {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -112,6 +154,11 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     // MARK: - Lookup Helpers
+
+    /// Fast in-memory check (zero disk `stat()` syscalls) safe for SwiftUI `body` filtering.
+    func hasCompletedItem(id: String) -> Bool {
+        return items.contains(where: { $0.id == id && $0.status.isCompleted })
+    }
 
     func completedItem(id: String) -> OfflineDownloadItem? {
         guard let item = items.first(where: { $0.id == id && $0.status.isCompleted }) else {
@@ -149,6 +196,25 @@ final class OfflineDownloadManager: ObservableObject {
 
     func folderGroup(forSlug slug: String) -> OfflineFolderGroup? {
         return completedFolders.first(where: { $0.folderSlug == slug })
+    }
+
+    /// Returns the most recent watch record across the local offline item and its original Google Drive file.
+    func resolvedWatchRecord(for item: OfflineDownloadItem) -> WatchRecord? {
+        let localRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: item.id)
+        let driveRecord = ActiveSessionStore.shared.loadWatchRecord(
+            accountId: item.sourceAccountId,
+            fileId: item.sourceFileId
+        )
+        switch (localRecord, driveRecord) {
+        case let (local?, drive?):
+            return local.lastPlayedAt >= drive.lastPlayedAt ? local : drive
+        case let (local?, nil):
+            return local
+        case let (nil, drive?):
+            return drive
+        case (nil, nil):
+            return nil
+        }
     }
 
     /// Scans sidecar subtitle files inside the item's local directory (both indexed and same-base-name files).
@@ -189,7 +255,7 @@ final class OfflineDownloadManager: ObservableObject {
         }
     }
 
-    func availableDeviceSpaceBytes() -> Int64? {
+    nonisolated static func queryAvailableDeviceSpaceBytes() -> Int64? {
         let url = OfflineStorageRoot.downloadsDirectoryURL
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let capacity = values.volumeAvailableCapacityForImportantUsage,
@@ -204,10 +270,24 @@ final class OfflineDownloadManager: ObservableObject {
         return nil
     }
 
+    func availableDeviceSpaceBytes() -> Int64? {
+        return Self.queryAvailableDeviceSpaceBytes()
+    }
+
     private var pendingRemainingBytes: Int64 {
-        items.reduce(Int64(0)) { acc, item in
+        let live = activeProgress.current
+        return items.reduce(Int64(0)) { acc, item in
             guard item.status.isActiveOrQueued else { return acc }
-            let remaining = max(0, item.expectedBytes - item.downloadedBytes)
+            let downloaded: Int64
+            let expected: Int64
+            if let live = live, live.itemId == item.id {
+                downloaded = max(item.downloadedBytes, live.downloadedBytes)
+                expected = live.expectedBytes > 0 ? live.expectedBytes : item.expectedBytes
+            } else {
+                downloaded = item.downloadedBytes
+                expected = item.expectedBytes
+            }
+            let remaining = max(0, expected - downloaded)
             return acc + remaining
         }
     }
@@ -339,6 +419,7 @@ final class OfflineDownloadManager: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         switch items[idx].status {
         case .downloading:
+            syncActiveProgressIntoItemIfNeeded(id: id)
             items[idx].status = .paused
             cancelActiveTransfer(keepPartFile: true)
             persistIndexAsync()
@@ -917,6 +998,11 @@ final class OfflineDownloadManager: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == nextItem.id }) else { return }
         items[idx].status = .downloading
         activeTransferItemId = nextItem.id
+        activeProgress.update(
+            itemId: nextItem.id,
+            downloadedBytes: items[idx].downloadedBytes,
+            expectedBytes: items[idx].expectedBytes
+        )
         persistIndexAsync()
         beginBackgroundTaskIfNeeded()
 
@@ -927,7 +1013,8 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     private func cancelActiveTransfer(keepPartFile: Bool) {
-        let partURL: URL? = activeTransferItemId.flatMap { id in
+        let cancelledId = activeTransferItemId
+        let partURL: URL? = cancelledId.flatMap { id in
             items.first(where: { $0.id == id })?.partFileURL
         }
         activeTransferSessionBridge?.cancel()
@@ -935,6 +1022,7 @@ final class OfflineDownloadManager: ObservableObject {
         activeTransferTask?.cancel()
         activeTransferTask = nil
         activeTransferItemId = nil
+        activeProgress.clear(ifMatching: cancelledId)
         endBackgroundTaskIfNeeded()
 
         if !keepPartFile, let url = partURL {
@@ -952,6 +1040,7 @@ final class OfflineDownloadManager: ObservableObject {
                 activeTransferSessionBridge = nil
                 activeTransferTask = nil
                 activeTransferItemId = nil
+                activeProgress.clear(ifMatching: downloadId)
                 startNextQueuedIfIdle()
             }
         }
@@ -979,6 +1068,11 @@ final class OfflineDownloadManager: ObservableObject {
             if existingOffset != current.downloadedBytes {
                 updateItem(id: downloadId) { $0.downloadedBytes = existingOffset }
             }
+            activeProgress.update(
+                itemId: downloadId,
+                downloadedBytes: existingOffset,
+                expectedBytes: current.expectedBytes
+            )
 
             // Re-check free disk space for remaining bytes
             let remaining = max(0, current.expectedBytes - existingOffset)
@@ -1103,6 +1197,7 @@ final class OfflineDownloadManager: ObservableObject {
                 // Truncate mismatched .part and restart cleanly from byte 0
                 try? fileManager.removeItem(at: partURL)
                 updateItem(id: downloadId) { $0.downloadedBytes = 0 }
+                activeProgress.update(itemId: downloadId, downloadedBytes: 0, expectedBytes: latest.expectedBytes)
                 continue
 
             case .retryableError(let message):
@@ -1131,15 +1226,25 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     private func handleTransferProgress(downloadId: String, bytesWritten: Int64, totalExpected: Int64?) {
-        let now = CACurrentMediaTime()
-        guard now - lastProgressUIUpdateAt >= 0.22 else { return }
-        lastProgressUIUpdateAt = now
+        guard activeTransferItemId == downloadId,
+              let item = items.first(where: { $0.id == downloadId }),
+              item.status == .downloading else { return }
+        let resolvedTotal = totalExpected.flatMap { $0 > 0 ? $0 : nil } ?? item.expectedBytes
+        activeProgress.update(
+            itemId: downloadId,
+            downloadedBytes: bytesWritten,
+            expectedBytes: resolvedTotal
+        )
+    }
 
-        guard let idx = items.firstIndex(where: { $0.id == downloadId }),
-              items[idx].status == .downloading else { return }
-        items[idx].downloadedBytes = bytesWritten
-        if let total = totalExpected, total > 0, items[idx].expectedBytes != total {
-            items[idx].expectedBytes = total
+    private func syncActiveProgressIntoItemIfNeeded(id: String) {
+        guard let prog = activeProgress.current, prog.itemId == id,
+              let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        if prog.downloadedBytes > items[idx].downloadedBytes {
+            items[idx].downloadedBytes = prog.downloadedBytes
+        }
+        if prog.expectedBytes > 0 && items[idx].expectedBytes != prog.expectedBytes {
+            items[idx].expectedBytes = prog.expectedBytes
         }
     }
 
@@ -1219,6 +1324,7 @@ final class OfflineDownloadManager: ObservableObject {
         guard items.contains(where: { $0.id == downloadId }) else { return false }
 
         let actualSize = max(finalBytes, Self.fileSize(at: finalURL, fileManager: fileManager))
+        activeProgress.clear(ifMatching: downloadId)
         updateItem(id: downloadId) { item in
             item.downloadedBytes = actualSize
             if item.expectedBytes <= 0 || actualSize > 0 {
@@ -1240,6 +1346,8 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     private func failDownload(id: String, message: String) {
+        syncActiveProgressIntoItemIfNeeded(id: id)
+        activeProgress.clear(ifMatching: id)
         updateItem(id: id) { item in
             item.status = .failed(message)
         }
@@ -1292,7 +1400,8 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     private func pauseActiveForBackgroundExpiration() {
-        if let activeId = activeTransferItemId,
+        let activeId = activeTransferItemId
+        if let activeId = activeId,
            let idx = items.firstIndex(where: { $0.id == activeId }),
            items[idx].status == .downloading {
             DiagnosticLogger.shared.log(
@@ -1300,6 +1409,7 @@ final class OfflineDownloadManager: ObservableObject {
                 category: "Downloads",
                 "Background time expiring -> pausing active download safely to preserve .part file"
             )
+            syncActiveProgressIntoItemIfNeeded(id: activeId)
             items[idx].status = .paused
         }
         activeTransferSessionBridge?.cancel()
@@ -1307,6 +1417,7 @@ final class OfflineDownloadManager: ObservableObject {
         activeTransferTask?.cancel()
         activeTransferTask = nil
         activeTransferItemId = nil
+        activeProgress.clear(ifMatching: activeId)
         persistIndexSync()
     }
 
@@ -1573,6 +1684,7 @@ final class OfflineDownloadManager: ObservableObject {
     private final class ActiveHTTPTransfer: NSObject, URLSessionDataDelegate {
         private static let filesEndpoint = "https://www.googleapis.com/drive/v3/files"
         private static let maxErrorBodyBytes = 16 * 1024
+        private static let progressThrottleInterval: CFTimeInterval = 0.22
 
         private let fileId: String
         private let accessToken: String
@@ -1594,6 +1706,7 @@ final class OfflineDownloadManager: ObservableObject {
         private var expectedTotalBytes: Int64?
         private var errorBodyBuffer = Data()
         private var writeError: String?
+        private var lastProgressSentAt: CFTimeInterval = 0
 
         init(
             fileId: String,
@@ -1792,7 +1905,11 @@ final class OfflineDownloadManager: ObservableObject {
                 do {
                     try handle.write(contentsOf: data)
                     bytesWritten += Int64(data.count)
-                    onProgress(bytesWritten, expectedTotalBytes)
+                    let now = CACurrentMediaTime()
+                    if now - lastProgressSentAt >= Self.progressThrottleInterval {
+                        lastProgressSentAt = now
+                        onProgress(bytesWritten, expectedTotalBytes)
+                    }
                 } catch {
                     writeError = "Penyimpanan penuh atau gagal menulis: \(error.localizedDescription)"
                     closeFileHandleOnIOQueue()

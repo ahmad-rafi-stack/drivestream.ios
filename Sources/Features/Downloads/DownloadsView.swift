@@ -8,10 +8,13 @@ struct DownloadsView: View {
 
     @State private var folderPendingDeletion: OfflineFolderGroup?
     @State private var alertErrorMessage: String?
+    @State private var availableSpaceBytes: Int64?
+    @State private var selectedFolderSlug: String?
+    @State private var selectedFolderInitialTitle: String = ""
 
     var body: some View {
         NavigationView {
-            Group {
+            ZStack {
                 if downloadManager.items.isEmpty {
                     emptyStateView
                 } else {
@@ -33,10 +36,44 @@ struct DownloadsView: View {
                     .listStyle(InsetGroupedListStyle())
                 }
             }
+            .background(
+                NavigationLink(
+                    destination: Group {
+                        if let slug = selectedFolderSlug {
+                            DownloadFolderDetailView(
+                                folderSlug: slug,
+                                initialDisplayName: selectedFolderInitialTitle
+                            )
+                        } else {
+                            EmptyView()
+                        }
+                    },
+                    isActive: Binding(
+                        get: { selectedFolderSlug != nil },
+                        set: { isActive in
+                            if !isActive {
+                                selectedFolderSlug = nil
+                            }
+                        }
+                    )
+                ) {
+                    EmptyView()
+                }
+                .hidden()
+            )
             .navigationTitle("Unduhan")
             .navigationBarTitleDisplayMode(.inline)
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            refreshAvailableSpace()
+        }
+        .onChange(of: downloadManager.totalCompletedBytes) { _ in
+            refreshAvailableSpace()
+        }
+        .onChange(of: downloadManager.items.count) { _ in
+            refreshAvailableSpace()
+        }
         .alert(
             "Hapus Folder Unduhan?",
             isPresented: Binding(
@@ -83,7 +120,7 @@ struct DownloadsView: View {
         let folderCount = downloadManager.completedFolders.count
         let videoCount = downloadManager.totalCompletedVideoCount
         let usedText = AppPreferences.formatByteCount(downloadManager.totalCompletedBytes)
-        let freeText = downloadManager.availableDeviceSpaceBytes().map { AppPreferences.formatByteCount($0) }
+        let freeText = availableSpaceBytes.map { AppPreferences.formatByteCount($0) }
 
         return Section {
             HStack(spacing: 12) {
@@ -138,12 +175,10 @@ struct DownloadsView: View {
             footer: Text("Video otomatis dikelompokkan berdasarkan folder asalnya di Google Drive.")
         ) {
             ForEach(downloadManager.completedFolders) { folder in
-                NavigationLink(
-                    destination: DownloadFolderDetailView(
-                        folderSlug: folder.folderSlug,
-                        initialDisplayName: folder.displayName
-                    )
-                ) {
+                Button(action: {
+                    selectedFolderInitialTitle = folder.displayName
+                    selectedFolderSlug = folder.folderSlug
+                }) {
                     HStack(spacing: 12) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 8)
@@ -164,8 +199,15 @@ struct DownloadsView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                     .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
@@ -199,7 +241,7 @@ struct DownloadsView: View {
     private var looseFilesSection: some View {
         Section(header: Text("File Lepas")) {
             ForEach(downloadManager.completedLooseFiles) { item in
-                let record = sessionStore.loadWatchRecord(accountId: "local", fileId: item.id)
+                let record = downloadManager.resolvedWatchRecord(for: item)
                 Button(action: {
                     OfflinePlayerPresenter.present(
                         item: item,
@@ -257,7 +299,7 @@ struct DownloadsView: View {
         ) { newName in
             Task { @MainActor in
                 if case .failure(let err) = await downloadManager.renameFolder(fromSlug: folder.folderSlug, toNewDisplayName: newName) {
-                    alertErrorMessage = err.localizedDescription
+                    showRenameError(err.localizedDescription)
                 }
             }
         }
@@ -276,9 +318,24 @@ struct DownloadsView: View {
         ) { newName in
             Task { @MainActor in
                 if case .failure(let err) = await downloadManager.renameItem(id: item.id, toNewName: newName) {
-                    alertErrorMessage = err.localizedDescription
+                    showRenameError(err.localizedDescription)
                 }
             }
+        }
+    }
+
+    private func showRenameError(_ message: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            alertErrorMessage = message
+        }
+    }
+
+    private func refreshAvailableSpace() {
+        Task {
+            let free = await Task.detached(priority: .utility) {
+                OfflineDownloadManager.queryAvailableDeviceSpaceBytes()
+            }.value
+            availableSpaceBytes = free
         }
     }
 
@@ -354,7 +411,7 @@ private struct DownloadFolderDetailView: View {
                         header: Text("\(episodes.count) video • \(AppPreferences.formatByteCount(folderGroup?.totalBytes ?? 0))")
                     ) {
                         ForEach(episodes) { item in
-                            let record = sessionStore.loadWatchRecord(accountId: "local", fileId: item.id)
+                            let record = downloadManager.resolvedWatchRecord(for: item)
                             let isSelected = selectedIds.contains(item.id)
                             Button(action: {
                                 if isSelecting {
@@ -508,7 +565,9 @@ private struct DownloadFolderDetailView: View {
         ) { newName in
             Task { @MainActor in
                 if case .failure(let err) = await downloadManager.renameItem(id: item.id, toNewName: newName) {
-                    alertErrorMessage = err.localizedDescription
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        alertErrorMessage = err.localizedDescription
+                    }
                 }
             }
         }
@@ -527,7 +586,27 @@ private struct DownloadFolderDetailView: View {
 
 private struct ActiveDownloadRowView: View {
     let item: OfflineDownloadItem
-    @ObservedObject private var downloadManager = OfflineDownloadManager.shared
+    @ObservedObject private var activeProgress = OfflineDownloadManager.shared.activeProgress
+
+    private var liveDownloadedBytes: Int64 {
+        if item.status.isDownloading, let prog = activeProgress.current, prog.itemId == item.id {
+            return max(item.downloadedBytes, prog.downloadedBytes)
+        }
+        return item.downloadedBytes
+    }
+
+    private var liveExpectedBytes: Int64 {
+        if item.status.isDownloading, let prog = activeProgress.current, prog.itemId == item.id, prog.expectedBytes > 0 {
+            return prog.expectedBytes
+        }
+        return item.expectedBytes
+    }
+
+    private var liveProgressFraction: Double {
+        if item.status.isCompleted { return 1.0 }
+        guard liveExpectedBytes > 0 else { return 0.0 }
+        return max(0.0, min(1.0, Double(liveDownloadedBytes) / Double(liveExpectedBytes)))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -557,7 +636,7 @@ private struct ActiveDownloadRowView: View {
             }
 
             if item.status.isDownloading || item.status.isPaused {
-                ProgressView(value: item.progressFraction)
+                ProgressView(value: liveProgressFraction)
                     .tint(item.status.isPaused ? .orange : .accentColor)
             }
 
@@ -572,65 +651,65 @@ private struct ActiveDownloadRowView: View {
             switch item.status {
             case .downloading, .queued:
                 Button(action: {
-                    downloadManager.pauseDownload(id: item.id)
+                    OfflineDownloadManager.shared.pauseDownload(id: item.id)
                 }) {
                     Image(systemName: "pause.circle.fill")
                         .font(.system(size: 24))
                         .foregroundColor(.accentColor)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Jeda unduhan")
 
                 Button(action: {
-                    downloadManager.cancelAndRemoveDownload(id: item.id)
+                    OfflineDownloadManager.shared.cancelAndRemoveDownload(id: item.id)
                 }) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(.secondary)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Batalkan unduhan")
 
             case .paused:
                 Button(action: {
-                    downloadManager.resumeDownload(id: item.id)
+                    OfflineDownloadManager.shared.resumeDownload(id: item.id)
                 }) {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 24))
                         .foregroundColor(.accentColor)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Lanjutkan unduhan")
 
                 Button(action: {
-                    downloadManager.cancelAndRemoveDownload(id: item.id)
+                    OfflineDownloadManager.shared.cancelAndRemoveDownload(id: item.id)
                 }) {
                     Image(systemName: "trash.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(.red)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Hapus unduhan")
 
             case .failed:
                 Button(action: {
-                    downloadManager.resumeDownload(id: item.id)
+                    OfflineDownloadManager.shared.resumeDownload(id: item.id)
                 }) {
                     Image(systemName: "arrow.clockwise.circle.fill")
                         .font(.system(size: 24))
                         .foregroundColor(.orange)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Coba lagi unduhan")
 
                 Button(action: {
-                    downloadManager.cancelAndRemoveDownload(id: item.id)
+                    OfflineDownloadManager.shared.cancelAndRemoveDownload(id: item.id)
                 }) {
                     Image(systemName: "trash.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(.red)
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(BorderlessButtonStyle())
                 .accessibilityLabel("Hapus unduhan")
 
             case .completed:
@@ -648,10 +727,10 @@ private struct ActiveDownloadRowView: View {
                 .foregroundColor(.secondary)
 
         case .downloading:
-            let pct = Int((item.progressFraction * 100.0).rounded())
-            let dl = AppPreferences.formatByteCount(item.downloadedBytes)
-            if item.expectedBytes > 0 {
-                let total = AppPreferences.formatByteCount(item.expectedBytes)
+            let pct = Int((liveProgressFraction * 100.0).rounded())
+            let dl = AppPreferences.formatByteCount(liveDownloadedBytes)
+            if liveExpectedBytes > 0 {
+                let total = AppPreferences.formatByteCount(liveExpectedBytes)
                 Text("\(dl) / \(total) • \(pct)%")
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundColor(.secondary)
@@ -809,7 +888,7 @@ private struct OfflineVideoRowView: View {
 private enum OfflinePlayerPresenter {
     static func present(item: OfflineDownloadItem, playlist: [OfflineDownloadItem]) {
         guard let presenter = topViewController() else { return }
-        let saved = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: item.id)
+        let saved = OfflineDownloadManager.shared.resolvedWatchRecord(for: item)
         let startAt = (saved?.isWatched == true) ? 0 : (saved?.position ?? 0)
         let initialDuration = (saved?.duration ?? 0) > 0 ? (saved?.duration ?? 0) : (item.durationSeconds ?? 0)
 

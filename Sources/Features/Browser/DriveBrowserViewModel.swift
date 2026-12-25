@@ -249,8 +249,10 @@ final class DriveBrowserViewModel: ObservableObject {
 
         let isGlobalSearch = isSearching && searchScope == .entireDrive
         let explicitFolderName: String?
-        if isGlobalSearch || currentFolder.id == "root" {
+        if isGlobalSearch {
             explicitFolderName = nil
+        } else if currentFolder.id == "root" {
+            explicitFolderName = ""
         } else {
             explicitFolderName = smartFolderDisplayName()
         }
@@ -635,7 +637,7 @@ final class DriveBrowserViewModel: ObservableObject {
 
     private func presentLocalVideoPlayer(localItem: OfflineDownloadItem, toastMessage: String?) {
         guard let presenter = Self.topViewController() else { return }
-        let savedRecord = ActiveSessionStore.shared.loadWatchRecord(accountId: "local", fileId: localItem.id)
+        let savedRecord = OfflineDownloadManager.shared.resolvedWatchRecord(for: localItem)
         let startAt = (savedRecord?.isWatched == true) ? 0 : (savedRecord?.position ?? 0)
         let initialDuration = (savedRecord?.duration ?? 0) > 0
             ? (savedRecord?.duration ?? 0)

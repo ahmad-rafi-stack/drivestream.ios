@@ -95,9 +95,16 @@ final class AppPreferences: ObservableObject {
         return "Sisa \(mins) mnt"
     }
 
-    static func formatByteCount(_ bytes: Int64) -> String {
+    private static let byteFormatterLock = NSLock()
+    private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: max(0, bytes))
+        return formatter
+    }()
+
+    static func formatByteCount(_ bytes: Int64) -> String {
+        byteFormatterLock.lock()
+        defer { byteFormatterLock.unlock() }
+        return byteFormatter.string(fromByteCount: max(0, bytes))
     }
 }

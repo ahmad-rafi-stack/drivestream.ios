@@ -11,7 +11,7 @@ struct HomeView: View {
         let activeId = accountStore.activeAccount?.accountId
         return sessionStore.watchRecords.filter { record in
             if record.accountId == "local" {
-                return downloadManager.completedItem(id: record.fileId) != nil
+                return downloadManager.hasCompletedItem(id: record.fileId)
             }
             if let activeId = activeId {
                 return record.accountId == activeId
@@ -22,25 +22,26 @@ struct HomeView: View {
 
     private func canResumeJetsamSession(_ session: ActivePlayerSession) -> Bool {
         if session.sourceKind == .localFile {
-            return downloadManager.completedItem(id: session.fileId) != nil
+            return downloadManager.hasCompletedItem(id: session.fileId)
         }
         return session.sourceKind == .googleDrive &&
             accountStore.accounts.contains(where: { $0.accountId == session.accountId })
     }
 
-    private var allVisibleSelected: Bool {
-        guard !filteredRecords.isEmpty else { return false }
-        return filteredRecords.allSatisfy { viewModel.selectedRecordIds.contains($0.id) }
+    private func allVisibleSelected(in records: [WatchRecord]) -> Bool {
+        guard !records.isEmpty else { return false }
+        return records.allSatisfy { viewModel.selectedRecordIds.contains($0.id) }
     }
 
-    private var selectedVisibleCount: Int {
-        return filteredRecords.reduce(0) { count, record in
+    private func selectedVisibleCount(in records: [WatchRecord]) -> Int {
+        return records.reduce(0) { count, record in
             count + (viewModel.selectedRecordIds.contains(record.id) ? 1 : 0)
         }
     }
 
     var body: some View {
-        NavigationView {
+        let records = filteredRecords
+        return NavigationView {
             List {
                 if !viewModel.isSelecting,
                    let activeSession = sessionStore.activeSession,
@@ -48,7 +49,7 @@ struct HomeView: View {
                     jetsamRecoverySection(activeSession)
                 }
 
-                continueWatchingSection
+                continueWatchingSection(records: records)
             }
             .listStyle(InsetGroupedListStyle())
             .navigationTitle("Beranda")
@@ -56,10 +57,10 @@ struct HomeView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     if viewModel.isSelecting {
-                        Button(allVisibleSelected ? "Batal Pilih" : "Pilih Semua") {
-                            viewModel.toggleSelectAll(in: filteredRecords)
+                        Button(allVisibleSelected(in: records) ? "Batal Pilih" : "Pilih Semua") {
+                            viewModel.toggleSelectAll(in: records)
                         }
-                    } else if !filteredRecords.isEmpty {
+                    } else if !records.isEmpty {
                         Button("Pilih") {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 viewModel.enterSelectionMode()
@@ -82,7 +83,7 @@ struct HomeView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 if viewModel.isSelecting {
-                    selectionBottomBar
+                    selectionBottomBar(selectedCount: selectedVisibleCount(in: records))
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -96,7 +97,7 @@ struct HomeView: View {
                 viewModel.exitSelectionMode()
             }
         }
-        .onChange(of: filteredRecords.isEmpty) { isEmpty in
+        .onChange(of: records.isEmpty) { isEmpty in
             if isEmpty && viewModel.isSelecting {
                 viewModel.exitSelectionMode()
             }
@@ -165,12 +166,12 @@ struct HomeView: View {
 
     // MARK: - Continue Watching Section (PRD §9 & §12)
 
-    private var continueWatchingSection: some View {
+    private func continueWatchingSection(records: [WatchRecord]) -> some View {
         Section(
             header: Text("Lanjutkan Menonton"),
             footer: Text(accountStore.activeAccount.map { "Riwayat untuk \($0.email). Geser kiri pada item untuk menghapus." } ?? "Tautkan akun Google Drive di tab Pengaturan untuk mulai menonton.")
         ) {
-            if accountStore.accounts.isEmpty && filteredRecords.isEmpty {
+            if accountStore.accounts.isEmpty && records.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "play.tv")
                         .font(.system(size: 36))
@@ -184,7 +185,7 @@ struct HomeView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
-            } else if filteredRecords.isEmpty {
+            } else if records.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "film.stack")
                         .font(.system(size: 34))
@@ -198,7 +199,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
-                ForEach(filteredRecords) { record in
+                ForEach(records) { record in
                     let isSelected = viewModel.selectedRecordIds.contains(record.id)
                     Button(action: {
                         if viewModel.isSelecting {
@@ -230,9 +231,8 @@ struct HomeView: View {
         }
     }
 
-    private var selectionBottomBar: some View {
-        let count = selectedVisibleCount
-        return VStack(spacing: 0) {
+    private func selectionBottomBar(selectedCount count: Int) -> some View {
+        VStack(spacing: 0) {
             Divider()
             HStack {
                 Text(count == 0 ? "Pilih item untuk dihapus" : "\(count) item dipilih")
@@ -261,7 +261,7 @@ struct HomeView: View {
 
     private var accountPickerMenu: some View {
         Menu {
-            if accountStore.accounts.isEmpty && filteredRecords.isEmpty {
+            if accountStore.accounts.isEmpty {
                 Text("Belum ada akun tertaut")
             } else {
                 ForEach(accountStore.accounts) { account in
