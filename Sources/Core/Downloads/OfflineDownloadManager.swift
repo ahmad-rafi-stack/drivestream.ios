@@ -629,6 +629,11 @@ final class OfflineDownloadManager: ObservableObject {
                 }
             }
             persistIndexAsync()
+            FolderTrackPreferencesStore.shared.renameFolderKey(
+                accountId: "local",
+                fromFolderId: oldSlug,
+                toFolderId: newSlug
+            )
             DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(newDisplay)'")
             return .success(newDisplay)
         }
@@ -792,6 +797,11 @@ final class OfflineDownloadManager: ObservableObject {
             }
         }
         persistIndexAsync()
+        FolderTrackPreferencesStore.shared.renameFolderKey(
+            accountId: "local",
+            fromFolderId: oldSlug,
+            toFolderId: canonicalSlug
+        )
         DiagnosticLogger.shared.log(.info, category: "Downloads", "Renamed folder '\(oldSlug)' -> '\(canonicalDisplay)' (\(plans.count) item(s))")
         return .success(canonicalDisplay)
     }
@@ -819,8 +829,19 @@ final class OfflineDownloadManager: ObservableObject {
             : item.fileExtension.lowercased()
 
         let withPreservedExt: String
-        if !originalExt.isEmpty && !trimmed.lowercased().hasSuffix(".\(originalExt)") {
-            withPreservedExt = "\(trimmed).\(originalExt)"
+        if !originalExt.isEmpty {
+            let extSuffix = ".\(originalExt)"
+            let rawBase: String
+            if trimmed.lowercased().hasSuffix(extSuffix) {
+                rawBase = String(trimmed.dropLast(extSuffix.count))
+            } else {
+                rawBase = trimmed
+            }
+            let cleanBase = rawBase.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            guard !cleanBase.isEmpty else {
+                return .failure(.invalidName("Nama file tidak valid."))
+            }
+            withPreservedExt = "\(cleanBase).\(originalExt)"
         } else {
             withPreservedExt = trimmed
         }

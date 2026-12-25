@@ -118,6 +118,32 @@ final class FolderTrackPreferencesStore {
         persistAsync(snapshot)
     }
 
+    func renameFolderKey(accountId: String, fromFolderId: String, toFolderId: String) {
+        guard !accountId.isEmpty,
+              !fromFolderId.isEmpty,
+              !toFolderId.isEmpty,
+              fromFolderId != toFolderId else {
+            return
+        }
+        let oldKey = Self.scopedKey(accountId: accountId, folderId: fromFolderId)
+        let newKey = Self.scopedKey(accountId: accountId, folderId: toFolderId)
+
+        lock.lock()
+        guard let existing = prefsByFolder.removeValue(forKey: oldKey) else {
+            lock.unlock()
+            return
+        }
+        if let targetExisting = prefsByFolder[newKey], targetExisting.updatedAt > existing.updatedAt {
+            // Preserve newer preferences already saved for the destination folder
+        } else {
+            prefsByFolder[newKey] = existing
+        }
+        let snapshot = prefsByFolder
+        lock.unlock()
+
+        persistAsync(snapshot)
+    }
+
     func removeAll(forAccountId accountId: String) {
         guard !accountId.isEmpty else { return }
         let prefix = "\(accountId)::"

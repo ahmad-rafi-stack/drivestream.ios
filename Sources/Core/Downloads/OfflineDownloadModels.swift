@@ -115,6 +115,86 @@ struct OfflineDownloadItem: Codable, Identifiable, Equatable {
     let createdAt: Date
     var completedAt: Date?
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case sourceAccountId
+        case sourceFileId
+        case fileName
+        case fileExtension
+        case folderDisplayName
+        case folderSlug
+        case relativeFilePath
+        case relativePartPath
+        case sidecarSubtitleRelativePaths
+        case pendingSubtitles
+        case expectedBytes
+        case downloadedBytes
+        case durationSeconds
+        case status
+        case createdAt
+        case completedAt
+    }
+
+    init(
+        id: String,
+        sourceAccountId: String,
+        sourceFileId: String,
+        fileName: String,
+        fileExtension: String,
+        folderDisplayName: String,
+        folderSlug: String,
+        relativeFilePath: String,
+        relativePartPath: String,
+        sidecarSubtitleRelativePaths: [String],
+        pendingSubtitles: [PendingSidecarSubtitle],
+        expectedBytes: Int64,
+        downloadedBytes: Int64,
+        durationSeconds: Double?,
+        status: OfflineDownloadStatus,
+        createdAt: Date,
+        completedAt: Date?
+    ) {
+        self.id = id
+        self.sourceAccountId = sourceAccountId
+        self.sourceFileId = sourceFileId
+        self.fileName = fileName
+        self.fileExtension = fileExtension
+        self.folderDisplayName = folderDisplayName
+        self.folderSlug = folderSlug
+        self.relativeFilePath = relativeFilePath
+        self.relativePartPath = relativePartPath
+        self.sidecarSubtitleRelativePaths = sidecarSubtitleRelativePaths
+        self.pendingSubtitles = pendingSubtitles
+        self.expectedBytes = expectedBytes
+        self.downloadedBytes = downloadedBytes
+        self.durationSeconds = durationSeconds
+        self.status = status
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.sourceAccountId = try container.decode(String.self, forKey: .sourceAccountId)
+        self.sourceFileId = try container.decode(String.self, forKey: .sourceFileId)
+        self.fileName = try container.decode(String.self, forKey: .fileName)
+        self.fileExtension = try container.decodeIfPresent(String.self, forKey: .fileExtension)
+            ?? (self.fileName as NSString).pathExtension.lowercased()
+        self.folderDisplayName = try container.decodeIfPresent(String.self, forKey: .folderDisplayName) ?? ""
+        self.folderSlug = try container.decodeIfPresent(String.self, forKey: .folderSlug) ?? ""
+        self.relativeFilePath = try container.decode(String.self, forKey: .relativeFilePath)
+        self.relativePartPath = try container.decode(String.self, forKey: .relativePartPath)
+        self.sidecarSubtitleRelativePaths = try container.decodeIfPresent([String].self, forKey: .sidecarSubtitleRelativePaths) ?? []
+        self.pendingSubtitles = try container.decodeIfPresent([PendingSidecarSubtitle].self, forKey: .pendingSubtitles) ?? []
+        self.expectedBytes = try container.decodeIfPresent(Int64.self, forKey: .expectedBytes) ?? 0
+        self.downloadedBytes = try container.decodeIfPresent(Int64.self, forKey: .downloadedBytes) ?? 0
+        self.durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        self.status = try container.decodeIfPresent(OfflineDownloadStatus.self, forKey: .status) ?? .paused
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
+    }
+
     var progressFraction: Double {
         if status.isCompleted { return 1.0 }
         guard expectedBytes > 0 else { return 0.0 }
@@ -204,8 +284,8 @@ enum OfflineStorageRoot {
             cleaned = cleaned.replacingOccurrences(of: "..", with: "_")
         }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        if cleaned.count > 80 {
-            cleaned = String(cleaned.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if cleaned.utf8.count > 160 {
+            cleaned = truncateUTF8(cleaned, maxBytes: 160).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         }
         if cleaned.isEmpty {
             return ("", "")
@@ -224,13 +304,39 @@ enum OfflineStorageRoot {
         if cleaned.isEmpty {
             return "video.\(fallbackExt)"
         }
-        if cleaned.count > 160 {
-            let ext = (cleaned as NSString).pathExtension
-            let base = (cleaned as NSString).deletingPathExtension
-            let maxBase = max(16, 155 - ext.count)
-            let clippedBase = String(base.prefix(maxBase)).trimmingCharacters(in: .whitespacesAndNewlines)
-            cleaned = ext.isEmpty ? clippedBase : "\(clippedBase).\(ext)"
+        if cleaned.utf8.count > 190 {
+            let rawExt = (cleaned as NSString).pathExtension
+            let hasValidExt = !rawExt.isEmpty && rawExt.utf8.count <= 16
+            if hasValidExt {
+                let base = (cleaned as NSString).deletingPathExtension
+                let maxBaseBytes = max(16, 190 - rawExt.utf8.count - 1)
+                let clippedBase = truncateUTF8(base, maxBytes: maxBaseBytes)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                let finalBase = clippedBase.isEmpty ? "video" : clippedBase
+                cleaned = "\(finalBase).\(rawExt)"
+            } else {
+                let clipped = truncateUTF8(cleaned, maxBytes: 190)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                cleaned = clipped.isEmpty ? "video.\(fallbackExt)" : clipped
+            }
         }
         return cleaned
+    }
+
+    /// Truncates a string at `Character` (grapheme cluster) boundaries so UTF-8 byte length
+    /// never exceeds `maxBytes` (protects APFS `NAME_MAX = 255` for CJK and multi-byte emoji).
+    private static func truncateUTF8(_ input: String, maxBytes: Int) -> String {
+        guard maxBytes > 0, input.utf8.count > maxBytes else { return input }
+        var result = ""
+        var usedBytes = 0
+        for ch in input {
+            let charBytes = ch.utf8.count
+            if usedBytes + charBytes > maxBytes {
+                break
+            }
+            result.append(ch)
+            usedBytes += charBytes
+        }
+        return result
     }
 }

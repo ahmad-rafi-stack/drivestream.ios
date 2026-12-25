@@ -90,7 +90,7 @@ actor TokenManager {
         ContinueThumbCache.shared.removeAll(forAccountId: accountId, legacyFileIds: deletedFileIds)
         DriveImagePipeline.shared.clearCaches(forAccountId: accountId)
         ExternalSubtitleManager.shared.clearCache(forAccountId: accountId)
-        Task { @MainActor in
+        await MainActor.run {
             OfflineDownloadManager.shared.cancelActiveDownloads(forAccountId: accountId)
         }
 
