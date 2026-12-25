@@ -923,11 +923,16 @@ final class PlayerOptionsSheetViewController: UIViewController {
     // MARK: - 4. Sleep Timer Sub-Panel
 
     private func buildSleepTimerPage() {
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = true
+        contentContainer.addSubview(scroll)
+
         let container = UIStackView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.axis = .vertical
         container.spacing = 10
-        contentContainer.addSubview(container)
+        scroll.addSubview(container)
 
         let existingRemaining = sleepTimerRemainingProvider()
         if let rem = existingRemaining, rem > 0 {
@@ -987,11 +992,20 @@ final class PlayerOptionsSheetViewController: UIViewController {
 
         picker.heightAnchor.constraint(equalToConstant: 148).isActive = true
 
+        let scrollHeight = scroll.heightAnchor.constraint(equalTo: container.heightAnchor, constant: 26)
+        scrollHeight.priority = .defaultLow
+
         NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: 12),
-            container.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -14),
-            container.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: 16),
-            container.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor, constant: -16)
+            scroll.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            scrollHeight,
+
+            container.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+            container.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -14),
+            container.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            container.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16)
         ])
 
         updateSleepSetButtonState()

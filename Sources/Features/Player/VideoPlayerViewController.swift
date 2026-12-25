@@ -1380,7 +1380,11 @@ final class VideoPlayerViewController: UIViewController {
                 self.engine?.handleDidEnterBackground()
             },
             nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.engine?.handleWillEnterForeground()
+                guard let self = self else { return }
+                if let endDate = self.sleepTimerEndDate, Date() >= endDate {
+                    self.sleepTimerTick()
+                }
+                self.engine?.handleWillEnterForeground()
             },
             nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self = self else { return }
@@ -1417,6 +1421,11 @@ final class VideoPlayerViewController: UIViewController {
 
         case .fileLoaded(let gen):
             guard gen >= activeEngineGeneration else { return }
+            if activeEngineGeneration > 0 && gen > activeEngineGeneration {
+                autoLoadedExternalSubIds.removeAll()
+                inFlightExternalSubIds.removeAll()
+                hasAppliedFolderTrackPrefs = false
+            }
             activeEngineGeneration = gen
             autoDetectExternalSubtitlesForCurrentVideo()
 
@@ -1900,12 +1909,13 @@ final class VideoPlayerViewController: UIViewController {
             if sysVol < 0.995 || (lastObservedSystemVolume ?? 0) < 0.995 {
                 applySystemVolume(1.0)
             }
+            let previousBoost = volumeBoostPercent
             let targetBoost = max(101.0, min(200.0, (Double(clamped) * 100.0).rounded()))
             if targetBoost != volumeBoostPercent {
                 volumeBoostPercent = targetBoost
                 engine?.setVolume(targetBoost)
             }
-            if isMuted {
+            if isMuted && targetBoost > previousBoost {
                 unmuteFromVolumeIncrease()
             }
         }

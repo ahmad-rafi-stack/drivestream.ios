@@ -1135,6 +1135,21 @@ final class MPVEngine: PlayerEngine {
 
                 self.emitTelemetry(force: true)
                 self.emitEvent(.playbackRestart(generation: eventGen), forGeneration: eventGen)
+
+                // Emit authoritative post-seek time-pos right after playbackRestart so paused keyframe seeks
+                // sync the scrubber thumb to the actual landed keyframe without jumping back to pre-seek time.
+                if let h = self.mpvHandle {
+                    var actualPos: Double = -1
+                    if mpv_get_property(h, "time-pos", MPV_FORMAT_DOUBLE, &actualPos) >= 0,
+                       actualPos.isFinite,
+                       actualPos >= 0 {
+                        self.telemetry.position = actualPos
+                        if !self.isScrubbing && self.lifecycleState == .ready && (actualPos >= 0.5 || self.savedPosition < 1.0) {
+                            self.savedPosition = actualPos
+                        }
+                        self.emitEvent(.timeChanged(position: actualPos, duration: self.telemetry.duration), forGeneration: eventGen)
+                    }
+                }
             }
 
         case MPV_EVENT_END_FILE:
